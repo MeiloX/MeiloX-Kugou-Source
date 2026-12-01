@@ -1,0 +1,22 @@
+{
+  "name": "meilox-kugou-source",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "GPL-3.0-only",
+  "engines": {
+    "node": ">=20.19.0"
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "npm run build && node --test test.mjs",
+    "package": "npm test && python3 package.py",
+    "test:public": "npm run build && node tools/live-readonly.mjs"
+  },
+  "dependencies": {
+    "@noble/hashes": "2.4.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}

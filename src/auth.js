@@ -1,0 +1,171 @@
+// SPDX-License-Identifier: GPL-3.0-only
+import { md5Hex, signedRequest } from './kugou-api.js';
+
+const loginUrl = 'https://m.kugou.com/loginReg.php?act=login&appid=3116&logintype=account' +
+  '&url=https%3A%2F%2Fm.kugou.com%2Findex.php%3Faflogin%3Dtrue';
+const profileUrl = 'https://gateway.kugou.com/v3/get_my_info';
+const modulus = BigInt('0xc40a2d0da76511f3bb1cc2bbd3afbd8bea83b4d6b05b6c13eb8920c53f1af7679' +
+  'b32ba0d0edb843240ef1b836efed3ee240734c14c1399fd6594d16af22f52525d14d72e0155c6dcc8638d4f' +
+  '7bb94f3a0b1f4c29f991972f2a160a25eb0a9e724336be7f69bbd319ffab1c6dd8470b021dc434f3faba89f4a2a01b33bdbdd08b');
+
+function decode(value) {
+  try { return decodeURIComponent(value); } catch { return value; }
+}
+
+function readFields(input, separator, mapping, fields) {
+  for (const item of input.split(separator)) {
+    const at = item.indexOf('=');
+    if (at < 1) continue;
+    const key = item.slice(0, at).trim();
+    if (!Object.prototype.hasOwnProperty.call(mapping, key)) continue;
+    const name = mapping[key];
+    const value = item.slice(at + 1).trim();
+    if (name === 'KuGoo') {
+      // The official login page emits an ampersand-separated cookie. Some
+      // exporters encode the entire cookie value in addition to its fields.
+      const nested = value.includes('=') ? value : decode(value);
+      if (!readFields(nested, '&', { a_id: 'appid', KugooID: 'userid', t: 'token' }, fields)) return false;
+    } else {
+      const decoded = decode(value);
+      if (name in fields && fields[name] !== decoded) return false;
+      fields[name] = decoded;
+    }
+  }
+  return true;
+}
+
+function normalized(fields) {
+  if (!fields || typeof fields.userid !== 'string' || !/^[1-9]\d{0,15}$/.test(fields.userid) ||
+      !Number.isSafeInteger(Number(fields.userid)) || !validToken(fields.token)) return null;
+  const result = { userid: fields.userid, token: fields.token };
+  for (const key of ['mid', 'dfid', 'vip_token']) {
+    if (validToken(fields[key])) result[key] = fields[key];
+  }
+  if (typeof fields.vip_type === 'string' && /^\d{1,3}$/.test(fields.vip_type)) result.vip_type = fields.vip_type;
+  return result;
+}
+
+function validToken(value) {
+  return typeof value === 'string' && /^[A-Za-z0-9._+/=~-]{1,512}$/.test(value);
+}
+
+function cookieSession(cookie) {
+  if (typeof cookie !== 'string' || cookie.length > 16384 || /[\u0000-\u001f\u007f]/.test(cookie)) return null;
+  const fields = Object.create(null);
+  const mapping = { userid: 'userid', token: 'token', KuGoo: 'KuGoo', kg_mid: 'mid', KUGOU_API_MID: 'mid',
+    dfid: 'dfid', kg_dfid: 'dfid', vip_token: 'vip_token', vip_type: 'vip_type' };
+  if (!readFields(cookie, ';', mapping, fields) || ('appid' in fields && fields.appid !== '3116')) return null;
+  return normalized(fields);
+}
+
+function configTag(context) {
+  return md5Hex(String(context.config?.cookie || '').trim());
+}
+
+export function kugouAccount(context) {
+  if (context.storage?.configTag === configTag(context)) {
+    try { return normalized(JSON.parse(context.storage.session)); } catch { return null; }
+  }
+  return cookieSession(context.config?.cookie);
+}
+
+function sessionTag(context) {
+  return md5Hex(JSON.stringify([configTag(context), context.storage?.configTag || '', context.storage?.session || '']));
+}
+
+// The self-profile endpoint takes a fixed 128-byte, right-zero-padded JSON
+// block under the Concept client public key. The public exponent is 65537.
+function profileProof(session, clienttime) {
+  const data = JSON.stringify({ token: session.token, clienttime });
+  if (data.length > 128) return null;
+  const hex = Array.from(data, char => char.charCodeAt(0).toString(16).padStart(2, '0')).join('').padEnd(256, '0');
+  const block = BigInt('0x' + hex);
+  let power = block;
+  for (let i = 0; i < 16; i++) power = power * power % modulus;
+  return (power * block % modulus).toString(16).toUpperCase().padStart(256, '0');
+}
+
+function selfProfile(context, action, session) {
+  const clienttime = Math.floor(Date.now() / 1000);
+  const p = profileProof(session, clienttime);
+  if (!p) return { error: 'AUTH_EXPIRED' };
+  const request = signedRequest(context, profileUrl, { plat: 1 }, { session, router: 'usercenter.kugou.com',
+    body: { visit_time: clienttime, usertype: 1, p, userid: Number(session.userid) } });
+  return { request, state: { stage: 'auth-profile', action, session, tag: sessionTag(context) } };
+}
+
+export function beginKugouAuth(operation, params, context) {
+  if (operation === 'account.get') {
+    const session = kugouAccount(context);
+    return session ? selfProfile(context, 'account', session) : { result: null };
+  }
+  if (operation !== 'feature.invoke' || params.feature !== 'login') return null;
+  if (params.action === 'logout') {
+    const storage = { ...context.storage, configTag: configTag(context) };
+    delete storage.session;
+    return { result: true, storage };
+  }
+  if (params.action === 'sessionState') {
+    const session = kugouAccount(context);
+    return session ? selfProfile(context, 'sessionState', session) : { result: { authenticated: false, kind: null } };
+  }
+  if (params.action !== 'webLogin') return { error: 'UNSUPPORTED' };
+  const resumed = params.parameters?.$continuation;
+  if (!resumed) {
+    return { result: { hostEffect: { type: 'web.auth', parameters: {
+      url: loginUrl, title: '酷狗概念版', allowedHosts: ['*.kugou.com'], cookieHosts: ['m.kugou.com'],
+      cookieNames: ['KuGoo', 'kg_mid', 'kg_dfid']
+    } }, continuation: { action: 'webLogin', tag: sessionTag(context) } } };
+  }
+  if (resumed.state?.action !== 'webLogin' || resumed.state.tag !== sessionTag(context)) return { error: 'AUTH_EXPIRED' };
+  if (!resumed.effect?.ok) {
+    return { error: ['CANCELLED', 'NETWORK', 'TIMEOUT', 'PERMISSION_DENIED', 'UNSUPPORTED'].includes(resumed.effect?.code)
+      ? resumed.effect.code : 'UNAVAILABLE' };
+  }
+  const cookies = resumed.effect.result?.cookies;
+  if (typeof cookies?.KuGoo !== 'string') return { error: 'AUTH_REQUIRED' };
+  if (cookies.KuGoo.includes(';')) return { error: 'INVALID_RESPONSE' };
+  const fields = ['KuGoo=' + cookies.KuGoo];
+  for (const key of ['kg_mid', 'kg_dfid']) {
+    if (!cookies[key]) continue;
+    if (!validToken(cookies[key])) return { error: 'INVALID_RESPONSE' };
+    fields.push(key + '=' + cookies[key]);
+  }
+  const session = cookieSession(fields.join('; '));
+  return session ? selfProfile(context, 'webLogin', session) : { error: 'AUTH_EXPIRED' };
+}
+
+export function resumeKugouAuth(operation, response, state, context) {
+  if (state?.stage !== 'auth-profile') return null;
+  const action = state.action;
+  if (operation !== (action === 'account' ? 'account.get' : 'feature.invoke') ||
+      !['account', 'webLogin', 'sessionState'].includes(action)) return { error: 'INVALID_RESPONSE' };
+  if (sessionTag(context) !== state.tag) return { error: 'AUTH_EXPIRED' };
+  if (response.error) return { error: response.error === 'TIMEOUT' ? 'TIMEOUT' : 'NETWORK' };
+  if (response.status === 401 || response.status === 403) return { error: 'AUTH_EXPIRED' };
+  if (response.status < 200 || response.status >= 300) return { error: 'NETWORK' };
+  let body;
+  try { body = JSON.parse(response.body); } catch { return { error: 'INVALID_RESPONSE' }; }
+  if (Number(body?.error_code) === 20028) return { error: 'VERIFICATION_REQUIRED' };
+  if (!body || Number(body.status) !== 1 || Number(body.error_code || 0) !== 0) {
+    return { error: Number(body?.status) === 0 ? 'AUTH_EXPIRED' : 'INVALID_RESPONSE' };
+  }
+  const data = body.data;
+  const id = String(data?.userid ?? data?.user_id ?? data?.userId ?? '');
+  if (!id) return { error: 'INVALID_RESPONSE' };
+  if (id !== state.session.userid) return { error: 'AUTH_EXPIRED' };
+  const name = data.nickname || data.nick_name || data.username || data.user_name;
+  const displayName = typeof name === 'string' && name.trim() ? name.trim().slice(0, 1000) : id;
+  const account = { accountId: id, displayName };
+  const pic = data.pic || data.userpic || data.user_pic || data.avatar;
+  if (typeof pic === 'string' && /^https?:\/\/([\w-]+\.)*(kugou\.com|kgimg\.com)\//i.test(pic)) {
+    account.avatarUrl = pic.replace(/^http:/i, 'https:');
+  }
+  if (action === 'account') return { result: account };
+  if (action === 'sessionState') return { result: { authenticated: true, kind: 'web', ...account } };
+  const session = { ...state.session };
+  if (data.vip_type != null && /^\d{1,3}$/.test(String(data.vip_type))) session.vip_type = String(data.vip_type);
+  if (validToken(data.vip_token)) session.vip_token = data.vip_token;
+  return { result: { authenticated: true, ...account },
+    storage: { ...context.storage, configTag: configTag(context), session: JSON.stringify(session) } };
+}

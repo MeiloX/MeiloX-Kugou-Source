@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// An audio hash can appear on several releases. KuGou checks the album and
+// recording IDs as well as the file hash when resolving playback rights.
+const hashPattern = /^[0-9a-f]{32}$/i;
+const numericId = /^[0-9]{1,20}$/;
+
+export function encodeTrackId(ref) {
+  if (typeof ref?.hash !== 'string' || !hashPattern.test(ref.hash)) return null;
+  const album = String(ref.albumId || '0');
+  const recording = String(ref.albumAudioId || '0');
+  if (!numericId.test(album) || !numericId.test(recording)) return null;
+  return [ref.hash.toLowerCase(), album, recording].join(':');
+}
+
+export function decodeTrackId(id) {
+  if (typeof id !== 'string') return null;
+  const parts = id.split(':');
+  if (parts.length !== 3) return null;
+  const [hash, albumId, albumAudioId] = parts;
+  const ref = { hash, albumId, albumAudioId };
+  return encodeTrackId(ref) === id ? ref : null;
+}
+
+export function catalogText(value, limit = 1000) {
+  if (typeof value !== 'string') return '';
+  return value.trim().slice(0, limit).replace(/[\uD800-\uDBFF]$/, '');
+}
+
+export function toHostTrack(row) {
+  const trackId = encodeTrackId(row?.ref);
+  const title = catalogText(row?.title);
+  if (!trackId || !title) return null;
+  const artists = [];
+  for (const credit of row.artists || []) {
+    const name = catalogText(typeof credit === 'string' ? credit : credit?.name);
+    if (name) artists.push(credit?.artistId ? { name, artistId: credit.artistId } : name);
+    if (artists.length === 50) break;
+  }
+  const duration = Math.round(row.durationMs);
+  const track = { trackId, title, artists, durationMs: Number.isSafeInteger(duration) && duration >= 0 ? duration : 0 };
+  if (typeof row.album === 'string') track.album = catalogText(row.album);
+  else if (row.album) track.album = { ...row.album, title: catalogText(row.album.title) };
+  if (row.artworkUrl && row.artworkUrl.length <= 8192) track.artworkUrl = row.artworkUrl;
+  return track;
+}
