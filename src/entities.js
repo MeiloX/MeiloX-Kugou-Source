@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import { signedRequest } from './kugou-api.js';
-import { artwork, catalogText, positiveId, toHostTrack } from './tracks.js';
+import { artwork, trackArtwork, catalogText, positiveId, toHostTrack } from './tracks.js';
 
 const gateway = 'https://gateway.kugou.com';
 const openApi = 'openapi.kugou.com';
@@ -41,7 +41,7 @@ function album(row) {
     ? Date.parse(rawDate + 'T00:00:00Z') : NaN;
   return {
     albumId, title, artists: credits(row.authors ?? row.singers, row.author_name ?? row.singer),
-    artworkUrl: artwork(row.sizable_cover ?? row.img), description: catalogText(row.intro, 10000) || undefined,
+    artworkUrl: artwork(row.sizable_cover, row.img), description: catalogText(row.intro, 10000) || undefined,
     trackCount: count(row.songcount), publishedAtMs: date >= 0 ? date : undefined,
   };
 }
@@ -51,7 +51,7 @@ function artist(row) {
   const name = catalogText(row?.author_name ?? row?.AuthorName);
   if (!artistId || !name) return null;
   return {
-    artistId, name, artworkUrl: artwork(row.sizable_avatar ?? row.Avatar), description: catalogText(row.intro, 10000) || undefined,
+    artistId, name, artworkUrl: artwork(row.sizable_avatar, row.Avatar), description: catalogText(row.intro, 10000) || undefined,
     trackCount: count(row.song_count ?? row.AudioCount), albumCount: count(row.album_count ?? row.AlbumCount),
     musicVideoCount: count(row.mv_count ?? row.VideoCount),
   };
@@ -77,7 +77,7 @@ function track(row) {
     ref: { hash: audio.hash, albumId, albumAudioId: positiveId(base.album_audio_id) },
     title: base.audio_name, artists: credits(row.authors, base.author_name),
     album: release && { title: release.album_name, albumId },
-    artworkUrl: artwork(release?.cover ?? row.trans_param?.union_cover), durationMs: audio.timelength ?? audio.duration,
+    artworkUrl: trackArtwork(row), durationMs: audio.timelength ?? audio.duration,
   });
 }
 

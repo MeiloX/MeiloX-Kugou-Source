@@ -9,10 +9,26 @@ export function positiveId(value) {
   return /^[1-9]\d{0,19}$/.test(String(value)) ? String(value) : undefined;
 }
 
-export function artwork(value) {
-  if (typeof value !== 'string' || value.length > 8192 ||
-      !/^https?:\/\/(?:[a-z0-9-]+\.)+(?:kugou\.com|kgimg\.com)\/[^\s\\#]+$/i.test(value)) return undefined;
-  return value.replace(/^http:/i, 'https:').replace(/\{size\}/g, '400');
+export function artwork(...candidates) {
+  for (const value of candidates) {
+    if (typeof value === 'string' && value.length <= 8192 &&
+        /^https?:\/\/(?:[a-z0-9-]+\.)+(?:kugou\.com|kgimg\.com)\/[^\s\\#]+$/i.test(value)) {
+      return value.replace(/^http:/i, 'https:').replace(/\{size\}/g, '400');
+    }
+  }
+}
+
+export function trackArtwork(row) {
+  if (!row) return undefined;
+  const cover = artwork(row.album_info?.cover, row.album_info?.sizable_cover, row.album_sizable_cover,
+    row.AlbumImage, row.cover, row.Image, row.audio_info?.trans_param?.union_cover, row.trans_param?.union_cover,
+    row.copyright?.trans_param_departed?.union_cover, row.info?.image);
+  if (cover) return cover;
+  const authors = row.authors || row.singerinfo || row.Singers;
+  for (const author of Array.isArray(authors) ? authors : []) {
+    const avatar = artwork(author?.base?.avatar, author?.sizable_avatar, author?.avatar);
+    if (avatar) return avatar;
+  }
 }
 
 export function encodeTrackId(ref) {

@@ -96,6 +96,11 @@ test('web login verifies the same identity, saves its device session and preserv
   const success = reply('feature.invoke', verify, ok(self));
   assert.deepEqual(success.result, { authenticated: true, accountId: '42', displayName: 'Test account' });
   const web = { ...context, storage: success.storage };
+  const check = invoke('account.get', {}, web);
+  for (const [code, error] of [[500, 'UNAVAILABLE'], [20017, 'AUTH_EXPIRED'], [20018, 'AUTH_EXPIRED'], [20028, 'VERIFICATION_REQUIRED']]) {
+    assert.deepEqual(reply('account.get', check, { status: 0, error_code: code }, web), { error });
+  }
+  assert.deepEqual(clone(plugin.onResponse('account.get', { status: 403 }, check.state, web)), { error: 'PERMISSION_DENIED' });
   const result = reply('account.get', invoke('account.get', {}, web), ok(profile), web);
   assert.equal(result.result.accountId, '42');
   const accountRequest = invoke('account.get', {}, web);
@@ -191,6 +196,10 @@ test('cloud playlists are owner-scoped, with separate public and private track r
   assert.equal(new URL(publicList.request.url).searchParams.has('token'), false);
 
   const liked = 'library.likedTracks';
+  const snapshot = reply(liked, invoke(liked, { metadataOnly: true }, configured),
+    ok({ userid: 42, info: [{ type: 0, listid: 3, is_def: 2, name: '收藏歌曲', count: 5 }] }), configured);
+  assert.equal(snapshot.playlistId, 'cloud:42:3:0');
+  assert.equal(snapshot.trackCount, 5);
   const index = invoke(liked, { limit: 1 }, configured);
   const list = reply(liked, index, ok({ userid: 42, info: [{ type: 0, listid: 3, is_def: 2 }] }), configured);
   const data = ok({ count: 2, info: [{ hash, album_audio_id: 180308451, filename: 'Artist - Song.mp3' }] });
@@ -227,4 +236,64 @@ test('album details combine the release count with its own metadata', () => {
   const album = reply(name, second, ok([metadata]));
   assert.deepEqual([album.title, album.trackCount, album.artists[0].artistId], ['模特', 10, '93475']);
   assert.equal(reply(name, second, ok([{ ...metadata, album_id: 1 }])).error, 'NOT_FOUND');
+});
+
+test('artist tracks use album artwork first, then the recording image or credited artist', () => {
+  const op = 'artist.tracks', req = invoke(op, { artistId: '188174', limit: 3 });
+  const avatar = 'http://singerimg.kugou.com/uploadpic/softhead/{size}/avatar.jpg';
+  const cover = 'http://imge.kugou.com/stdmusic/{size}/cover.jpg';
+  const row = { base: { audio_name: 'Song', album_audio_id: 180308451 }, audio_info: { hash }, authors: [{ base: { avatar } }] };
+  const data = ok({ total: 3, songs: [row, { ...row, album_info: { cover: 'broken' }, copyright: { trans_param_departed: { union_cover: cover } } },
+    { ...row, album_info: { cover }, copyright: { trans_param_departed: { union_cover: avatar } } }] });
+  const urls = reply(op, req, data).items.map(track => track.artworkUrl);
+  assert.deepEqual(urls, [avatar, cover, cover].map(url => url.replace('http:', 'https:').replace('{size}', '400')));
+});
+
+test('likes and playlist edits preserve release identity and require a confirmed server change', () => {
+  const song = { hash, mixsongid: 180308451, fileid: 15 };
+  const other = { hash, mixsongid: 180308452, fileid: 16 };
+  const index = ok({ userid: 42, info: [{ listid: 6, type: 0, is_def: 2, list_create_userid: 42 }] });
+  const page = rows => ok({ listid: 6, count: rows.length, info: rows });
+  const batch = 'track.liked';
+  const otherId = hash + ':0:180308452';
+  const read = reply(batch, invoke(batch, { trackIds: [id, otherId] }, configured), index, configured);
+  assert.deepEqual(reply(batch, read, page([other]), configured).items,
+    [{ trackId: id, liked: false }, { trackId: otherId, liked: true }]);
+  const op = 'track.like';
+  const scan = reply(op, invoke(op, { trackId: id, liked: false }, configured), index, configured);
+  const write = reply(op, scan, page([other, song]), configured);
+  assert.deepEqual(JSON.parse(write.request.body).data, [{ fileid: 15 }]);
+  const verify = reply(op, write, ok({ listid: 6, code: 0 }), configured);
+  assert.equal(reply(op, verify, page([other]), configured), true);
+  assert.equal(reply(op, verify, page([song, other]), configured).error, 'UNAVAILABLE');
+  const remove = 'playlist.delete';
+  const attempt = invoke(remove, { playlistId: 'cloud:42:6:0' }, configured);
+  assert.equal(reply(remove, attempt, index, configured).error, 'PERMISSION_DENIED');
+  assert.equal(invoke(remove, { playlistId: 'cloud:43:6:0' }, configured).error, 'PERMISSION_DENIED');
+});
+
+test('collection membership keeps albums, subscriptions and owned playlists distinct', () => {
+  const op = 'collection.saved';
+  const cloud = ok({ userid: 42, total_ver: 5, info: [
+    { source: 2, type: 1, name: 'Album', listid: 17, list_create_listid: 23 },
+    { source: 1, type: 0, name: 'Own', listid: 19, global_collection_id: 'own' },
+  ] });
+  const check = (type, id) => reply(op, invoke(op, { type, id }, configured), cloud, configured);
+  assert.equal(check('album', '23'), true);
+  assert.equal(check('playlist', 'own'), false);
+  const save = 'collection.save';
+  assert.equal(reply(save, invoke(save, { type: 'playlist', id: 'own', saved: false }, configured), cloud, configured), true);
+  for (const action of ['track.like', 'playlist.create', 'playlist.addTracks', 'collection.save']) {
+    assert.equal(invoke(action).error, 'AUTH_REQUIRED');
+  }
+});
+
+test('public links round-trip without exposing private playlist identifiers', () => {
+  const share = (kind, id) => invoke('feature.invoke', { feature: 'social', action: 'shareLink', parameters: { resource: { kind, id } } }).result;
+  for (const [kind, type, key] of [['Song', 'track', id], ['Album', 'album', '968143'], ['Playlist', 'playlist', 'collection_3_1863870844_4_0']]) {
+    const url = share(kind, key);
+    assert.deepEqual(invoke('links.resolve', { url }).contentRef, { providerId: 'kugou', type, contentId: key });
+  }
+  assert.equal(share('Playlist', 'cloud:42:3:0'), null);
+  assert.equal(invoke('links.resolve', { url: 'https://www.kugou.com.example.org/yy/album/single/968143.html' }), null);
 });

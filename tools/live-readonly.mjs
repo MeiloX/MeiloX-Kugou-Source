@@ -13,7 +13,7 @@ async function run(operation, params) {
     assert.ok(hop < 4, 'Exceeded the host request budget');
     const { url, method, headers, body } = value.request;
     const target = new URL(url);
-    assert.ok(['gateway.kugou.com', 'lyrics.kugou.com'].includes(target.hostname));
+    assert.ok(['gateway.kugou.com', 'lyrics.kugou.com', 'www.kugou.com'].includes(target.hostname));
     assert.equal(target.protocol, 'https:');
     assert.ok([...target.searchParams].every(([key, value]) => !/^(?:token|vip_?token)$/i.test(key) || value === ''),
       'Public requests must not carry an account token');
@@ -71,13 +71,26 @@ const discovery = await run('feed.discover', { limit: 6 });
 assert.ok(discovery.categories?.length >= 4);
 for (const category of discovery.categories) {
   const result = await run('feed.discover', { categoryId: category.id, limit: 6 });
-  assert.ok(result.sections?.[0]?.items?.length, category.id);
-  await openItem(result.sections[0].items[0]);
+  const first = result.sections?.flatMap(section => section.items)[0];
+  assert.ok(first, category.id);
+  await openItem(first);
   if (result.hasMore) {
     const next = await run('feed.discover', { categoryId: category.id, cursor: result.nextCursor, limit: 6 });
     assert.ok(next.sections?.length && next.nextCursor !== result.nextCursor);
   }
 }
+
+const daily = await run('feature.invoke', { feature: 'discovery', action: 'dailySongs' });
+assert.ok(daily.result?.tracks?.length);
+await openItem({ type: 'track', track: daily.result.tracks[0] });
+const rankings = await run('feature.invoke', { feature: 'discovery', action: 'topLists' });
+const chart = rankings.result.list[0];
+assert.ok(chart.id.startsWith('rank:'));
+const ranking = await run('playlist.tracks', { playlistId: chart.id, limit: 3 });
+assert.ok(ranking.items.length && ranking.hasMore);
+await openItem({ type: 'track', track: ranking.items[0] });
+const linked = await run('links.resolve', { url: 'https://www.kugou.com/song/g19iab.html' });
+assert.equal(linked.contentRef?.contentId, 'de537cda881e830385edaf2f6738695a:968143:32112459');
 
 const page = await run('catalog.search', { query: '生日快乐', type: 'track', offset: 0, limit: 30 });
 assert.ok(page.items?.length && page.items.every(item => item.type === 'track'));
@@ -95,6 +108,9 @@ await audioHeader(id, 'standard');
 const songPage = await run('catalog.search', { query: '李白', type: 'track', limit: 30 });
 const song = songPage.items.map(item => item.track).find(item => item.title === '李白' && item.album?.albumId === '968143');
 assert.ok(song?.artists.some(artist => artist.artistId === '93475'));
+const discussion = await run('feature.invoke', { feature: 'social', action: 'comments',
+  parameters: { contentType: 'track', contentId: song.trackId, pageSize: 5, sortType: 'recommended' } });
+assert.ok(discussion.result?.comments?.length && discussion.result.totalCount > 0);
 const artistId = '93475', albumId = song.album.albumId;
 assert.equal((await run('artist.get', { artistId })).name, '李荣浩');
 assert.equal((await run('album.get', { albumId })).title, '模特');
@@ -102,6 +118,16 @@ for (const [op, params] of [['artist.tracks', { artistId }], ['album.tracks', { 
   const songs = await run(op, { ...params, limit: 30 });
   assert.ok(songs.items?.some(item => item.trackId === song.trackId), op + ' lost the original recording');
 }
+
+const leiSongs = await run('artist.tracks', { artistId: '188174', limit: 30 });
+const clip = leiSongs.items.find(item => item.title.includes('17秒片段'));
+assert.ok(clip, 'Expected the Lei Jun recording without an album cover');
+const cover = await fetch(clip.artworkUrl, { headers: { Range: 'bytes=0-31' }, signal: AbortSignal.timeout(12000) });
+assert.ok(cover.ok);
+assert.match(cover.headers.get('content-type') || '', /^image\//);
+assert.deepEqual(Array.from(new Uint8Array(await cover.arrayBuffer()).slice(0, 3)), [0xff, 0xd8, 0xff]);
+const batchIds = [song.trackId, clip.trackId, id];
+assert.deepEqual(Array.from(await run('catalog.tracks', { trackIds: batchIds }), track => track.trackId), batchIds);
 
 const anthem = 'e66c7b83424d799bab8df2941a53cf0e:2065738:104978588';
 const tiers = ['standard', 'exhigh', 'lossless', 'hires'];

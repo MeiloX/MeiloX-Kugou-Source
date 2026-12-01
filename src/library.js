@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import { kugouAccount } from './auth.js';
 import { recordingRequest, signedRequest, trackResult } from './kugou-api.js';
-import { artwork, catalogText, positiveId, toHostTrack } from './tracks.js';
+import { artwork, trackArtwork, catalogText, positiveId, toHostTrack } from './tracks.js';
 
 const gateway = 'https://gateway.kugou.com';
 const cloudRouter = 'cloudlist.service.kugou.com';
@@ -16,7 +16,7 @@ function integer(value) {
   return Number.isSafeInteger(number) && number >= 0 ? number : null;
 }
 
-function playlistId(row, session) {
+export function playlistId(row, session) {
   const global = Number(row.type) === 1 ? row.list_create_gid || row.global_collection_id : row.global_collection_id;
   const privateList = Number(row.is_pri) === 1 || (integer(row.type) === 0 && integer(row.is_publish) === 0);
   if (global && publicPattern.test(global) && !privateList) return global;
@@ -24,11 +24,19 @@ function playlistId(row, session) {
   return `cloud:${session.userid}:${row.listid}:${row.type}`;
 }
 
-function playlist(row, id) {
+export function ownsPlaylist(row, session, fromLibrary = false) {
+  if (!session || integer(row?.type) !== 0 || integer(row.source) === 2 || !positiveId(row.listid)) return false;
+  const creator = positiveId(row.list_create_userid);
+  return creator ? creator === session.userid : fromLibrary;
+}
+
+export function playlist(row, id, session, fromLibrary = false) {
   const title = catalogText(row?.name);
   if (!id || !title) return null;
   return {
     playlistId: id, title, trackCount: integer(row.count) ?? undefined,
+    editableActions: ownsPlaylist(row, session, fromLibrary) && !Number(row.is_def)
+      ? ['addTracks', 'removeTracks', 'reorderTracks', 'update', 'delete'] : undefined,
     creatorName: catalogText(row.list_create_username) || undefined, artworkUrl: artwork(row.pic),
     description: catalogText(row.intro, 10000) || undefined,
   };
@@ -57,13 +65,13 @@ function song(row) {
     ref: { hash, albumId, albumAudioId: positiveId(row.mixsongid) || positiveId(row.add_mixsongid) || positiveId(row.album_audio_id) },
     title: catalogText(row.songname || (split >= 0 ? name.slice(split + 3) : name)),
     artists, album: { albumId, title: catalogText(release?.name || release?.album_name || row.album_name) },
-    artworkUrl: artwork(row.cover || row.trans_param?.union_cover),
+    artworkUrl: trackArtwork(row),
     durationMs: integer(row.timelen) ?? integer(row.timelength) ?? (integer(row.duration) || 0) * 1000,
   };
 }
 
 function needsRecording(song) {
-  return song.ref.albumAudioId && (!song.ref.hash || !song.title || !song.album.albumId || !song.album.title ||
+  return song.ref.albumAudioId && (!song.ref.hash || !song.title || !song.artworkUrl || !song.album.albumId || !song.album.title ||
     !song.artists.length || song.artists.some(credit => !credit.artistId));
 }
 
@@ -136,7 +144,9 @@ function start(operation, params, context) {
   const offset = integer(params.cursor) ?? integer(params.offset) ?? 0;
   const limit = Math.max(1, Math.min(100, integer(params.limit) ?? 30));
   const state = { operation, offset, limit, index: operation === liked ? 0 : offset, id: params.playlistId || '' };
-  if (operation.startsWith('library.')) return libraryIndex(context, state);
+  if (operation.startsWith('library.')) {
+    return libraryIndex(context, { ...state, metadataOnly: operation === liked && params.metadataOnly === true });
+  }
   const local = localPattern.exec(state.id);
   if (local && kugouAccount(context)?.userid !== local[1]) return { error: 'AUTH_REQUIRED' };
   if (operation === 'playlist.get') {
@@ -186,10 +196,12 @@ function projectIndex(data, state, context) {
     if (!row || Number(row.source) === 2) continue; // An album subscription occupies a cloud-list slot.
     if (state.operation === liked) {
       if (integer(row.is_def) !== 2 || integer(row.type) !== 0 || !/^\d+$/.test(String(row.listid))) continue;
-      return continueAt(context, { ...state, stage: 'libraryTracks', id: `cloud:${session.userid}:${row.listid}:0` });
+      const id = `cloud:${session.userid}:${row.listid}:0`;
+      if (state.metadataOnly) return playlist(row, id, session, true) || { error: 'INVALID_RESPONSE' };
+      return continueAt(context, { ...state, stage: 'libraryTracks', id });
     }
     const id = playlistId(row, session);
-    const value = playlist(row, id);
+    const value = playlist(row, id, session, true);
     if (!value) continue;
     if (state.operation === 'playlist.get') {
       if (state.id === id) return value;
@@ -211,7 +223,7 @@ function projectTracks(data, state, context) {
   if (state.operation === 'playlist.get') {
     const info = data.list_info;
     if (!info || info.global_collection_id !== state.id) return { error: 'NOT_FOUND' };
-    return playlist(info, state.id) || { error: 'INVALID_RESPONSE' };
+    return playlist(info, state.id, kugouAccount(context)) || { error: 'INVALID_RESPONSE' };
   }
   const rows = data.songs ?? data.info ?? data.list;
   if (!Array.isArray(rows)) return { error: 'INVALID_RESPONSE' };

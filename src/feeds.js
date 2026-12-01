@@ -2,13 +2,14 @@
 // KuGou Concept discovery cards, playlist recommendations, and new releases.
 import { kugouAccount } from './auth.js';
 import { md5Hex, midFor, signedRequest } from './kugou-api.js';
-import { artwork, catalogText, positiveId, toHostTrack } from './tracks.js';
+import { artwork, trackArtwork, catalogText, positiveId, toHostTrack } from './tracks.js';
 
 const gateway = 'https://gateway.kugou.com';
 const categories = [
   { id: 'playlists', title: '推荐歌单' }, { id: 'styles', title: '曲风盲盒' },
   { id: 'songs', title: '新歌速递' }, { id: 'albums', title: '新碟上架' },
 ];
+export { categories as feedCategories };
 const regions = { chn: '华语新碟', eur: '欧美新碟', jpn: '日语新碟', kor: '韩语新碟' };
 const error = code => ({ error: code });
 
@@ -27,7 +28,7 @@ function asTrack(row) {
     title: row.songname || [row.ori_audio_name, row.suffix_audio_name].filter(Boolean).join(' '),
     artists: artists.length ? artists : String(row.author_name || '').split('、'),
     album: { title: album.album_name || row.album_name, albumId },
-    artworkUrl: artwork(album.sizable_cover) || artwork(row.album_sizable_cover) || artwork(audio.trans_param?.union_cover),
+    artworkUrl: trackArtwork(row),
     durationMs: Number(audio.timelength || audio.timelength_128),
   });
   return track && { type: 'track', track };
@@ -37,7 +38,7 @@ function asPlaylist(row) {
   const playlistId = row?.global_collection_id;
   const title = catalogText(row?.specialname);
   if (!title || typeof playlistId !== 'string' || !/^[a-zA-Z0-9_-]{1,256}$/.test(playlistId)) return null;
-  const playlist = { playlistId, title, artworkUrl: artwork(row.imgurl) || artwork(row.flexible_cover),
+  const playlist = { playlistId, title, artworkUrl: artwork(row.imgurl, row.flexible_cover),
     creatorName: catalogText(row.nickname) || undefined };
   if (Number.isSafeInteger(row.play_count) && row.play_count >= 0) playlist.playCount = row.play_count;
   return { type: 'playlist', playlist };

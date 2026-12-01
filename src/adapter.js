@@ -1,12 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-only
+import { beginComments, onCommentsResponse } from './comments.js';
+import { accountPlaylists, onAccountPlaylists } from './account.js';
 import { beginKugouAuth, kugouAccount, resumeKugouAuth } from './auth.js';
 import { searchRequest, searchResult, trackRequest, trackResult, playbackRequest, playbackResult,
-  levels, assetRequest, recordingAssets, beginAuthorizedPlayback, resumeAuthorizedPlayback } from './kugou-api.js';
+  levels, assetRequest, assetBatchRequest, recordingRequest, recordingAssets, beginAuthorizedPlayback, resumeAuthorizedPlayback } from './kugou-api.js';
 import { entityOperations, entitySearch, onEntityResponse } from './entities.js';
+import { beginDiscovery, onDiscoveryResponse, withDiscoveryCategories } from './discovery.js';
 import { feedOperations, onFeedResponse } from './feeds.js';
+import { playlistEditOperations, onPlaylistEditResponse } from './playlist-edits.js';
+import { collectionOperations, onCollectionResponse } from './collections.js';
+import { resolveKugouLink, publicFeature, onPublicResponse } from './links.js';
+import { likeOperations, onLikeResponse } from './likes.js';
 import { libraryOperations, onLibraryResponse } from './library.js';
 import { lyricsRequest, lyricsResponse } from './lyrics.js';
-import { decodeTrackId, toHostTrack } from './tracks.js';
+import { decodeTrackId, encodeTrackId, toHostTrack } from './tracks.js';
 
 const wireQuality = new Map(Object.entries(levels).map(([wire, host]) => [host, wire]));
 const invalid = () => ({ error: 'INVALID_RESPONSE' });
@@ -44,6 +51,37 @@ function searchPage(data, state) {
   return hasMore ? { items, hasMore, nextCursor: String(end) } : { items, hasMore };
 }
 
+function trackBatch(params, context) {
+  if (!Array.isArray(params.trackIds) || params.trackIds.length > 30) return invalid();
+  const refs = [...new Set(params.trackIds)].map(decodeTrackId);
+  if (refs.some(ref => !ref)) return invalid();
+  if (!refs.length) return [];
+  const recordings = refs.filter(ref => ref.albumAudioId !== '0');
+  if (recordings.length) {
+    return { request: recordingRequest(context, [...new Set(recordings.map(ref => ref.albumAudioId))]),
+      state: { stage: 'recordings', refs } };
+  }
+  return { request: assetBatchRequest(context, refs, false), state: { stage: 'files', refs } };
+}
+
+function trackBatchResult(body, state, context) {
+  const byFile = state.stage === 'files';
+  const items = state.items || [];
+  const missingIds = state.refs.filter(ref => ref.albumAudioId === '0');
+  for (const ref of byFile ? missingIds : state.refs.filter(ref => ref.albumAudioId !== '0')) {
+    const detail = trackResult(body, ref);
+    if (detail.error === 'NOT_FOUND') continue;
+    if (detail.error) return detail;
+    const track = toHostTrack(detail);
+    if (track) items.push(track);
+  }
+  if (!byFile && missingIds.length) {
+    return { request: assetBatchRequest(context, missingIds, false), state: { ...state, stage: 'files', items } };
+  }
+  const byId = new Map(items.map(track => [track.trackId, track]));
+  return state.refs.map(ref => byId.get(encodeTrackId(ref))).filter(Boolean);
+}
+
 function trackOperation(operation, params, context) {
   const ref = decodeTrackId(params.trackId);
   if (!ref) return { error: 'NOT_FOUND' };
@@ -58,11 +96,21 @@ function trackOperation(operation, params, context) {
 }
 
 function onResponse(operation, response, state, context) {
+  if (state?.commentAction) return onCommentsResponse(response, state, context);
+  if (state?.accountPlaylists) return onAccountPlaylists(response, state, context);
+  if (state?.discoveryAction) return onDiscoveryResponse(operation, response, state, context);
+  if (state?.publicAction) return onPublicResponse(operation, response, state, context);
   if (operation === 'account.get' || operation === 'feature.invoke') {
     return resumeKugouAuth(operation, response, state, context) || invalid();
   }
+  if (Object.hasOwn(playlistEditOperations, operation)) return onPlaylistEditResponse(operation, response, state, context);
+  if (Object.hasOwn(collectionOperations, operation)) return onCollectionResponse(operation, response, state, context);
+  if (Object.hasOwn(likeOperations, operation)) return onLikeResponse(operation, response, state, context);
   if (state?.entity) return onEntityResponse(operation, response, state, context);
-  if (Object.hasOwn(feedOperations, operation)) return onFeedResponse(operation, response, state, context);
+  if (Object.hasOwn(feedOperations, operation)) {
+    const page = onFeedResponse(operation, response, state, context);
+    return operation === 'feed.discover' ? withDiscoveryCategories(page) : page;
+  }
   if (Object.hasOwn(libraryOperations, operation)) return onLibraryResponse(operation, response, state, context);
   if (response.error) return { error: response.error === 'RESPONSE_TOO_LARGE' ? 'INVALID_RESPONSE' : response.error };
   if (response.status === 401) return { error: 'AUTH_EXPIRED' };
@@ -75,6 +123,7 @@ function onResponse(operation, response, state, context) {
   switch (operation) {
     case 'catalog.search':
       return searchPage(data, state);
+    case 'catalog.tracks': return trackBatchResult(data, state, context);
     case 'catalog.track': {
       const track = trackResult(data, state.ref);
       return track.error === 'NOT_FOUND' ? null : track.error ? track : toHostTrack(track);
@@ -99,11 +148,19 @@ function onResponse(operation, response, state, context) {
   }
 }
 
-const operations = { ...entityOperations, ...feedOperations, ...libraryOperations, 'catalog.search': search, onResponse };
+const operations = { ...entityOperations, ...feedOperations, ...collectionOperations, ...playlistEditOperations, ...likeOperations, ...libraryOperations, 'links.resolve': resolveKugouLink, 'catalog.search': search, 'catalog.tracks': trackBatch, onResponse };
 for (const name of ['catalog.track', 'playback.resolve', 'playback.qualities', 'lyrics.get']) {
   operations[name] = (params, context) => trackOperation(name, params, context);
 }
-for (const name of ['account.get', 'feature.invoke']) {
-  operations[name] = (params, context) => beginKugouAuth(name, params, context) || { error: 'UNSUPPORTED' };
+operations['account.get'] = (params, context) => beginKugouAuth('account.get', params, context);
+operations['feature.invoke'] = (params, context) => {
+  if (params.feature === 'account' && params.action === 'accountPlaylists') return accountPlaylists(params, context);
+  if (params.feature === 'social') return beginComments(params, context) ?? publicFeature(params, context);
+  if (params.feature === 'discovery') return publicFeature(params, context);
+  return beginKugouAuth('feature.invoke', params, context) || { error: 'UNSUPPORTED' };
+};
+for (const name of ['feature.invoke', 'feed.discover', 'playlist.get', 'playlist.tracks']) {
+  const fallback = operations[name];
+  operations[name] = (params, context) => beginDiscovery(name, params, context) ?? fallback(params, context);
 }
 globalThis.sourcePlugin = Object.freeze(operations);

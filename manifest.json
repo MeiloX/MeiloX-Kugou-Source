@@ -3,32 +3,46 @@
   "providerId": "kugou",
   "name": "酷狗概念版",
   "author": "MeiloX contributors",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "apiVersion": 2,
   "entry": "index.js",
   "description": "浏览酷狗推荐、艺人、专辑和歌单，按本人酷狗概念版账号的权益播放。",
   "capabilities": [
-    "catalog.search", "catalog.track", "lyrics.get",
+    "links.resolve", "catalog.search", "catalog.track", "catalog.tracks", "lyrics.get",
     "playback.qualities", "playback.resolve", "account.get", "feature.invoke",
+    "playlist.create", "playlist.update", "playlist.delete", "playlist.addTracks", "playlist.removeTracks", "playlist.reorderTracks",
+    "track.liked", "track.like", "collection.saved", "collection.save", "library.savedAlbums", "library.followedArtists",
     "feed.home", "feed.discover", "artist.get", "artist.tracks", "artist.albums", "album.get", "album.tracks",
     "playlist.get", "playlist.tracks", "library.createdPlaylists", "library.savedPlaylists", "library.likedTracks"
   ],
+  "catalogBatchSize": 30,
+  "collectionTypes": ["artist", "album", "playlist"],
   "searchTypes": ["track", "artist", "album", "playlist"],
   "permissions": {
     "network": ["*.kugou.com", "*.kgimg.com"],
     "storage": true,
     "effects": ["web.auth"]
   },
-  "features": { "login": ["webLogin", "sessionState", "logout"] },
-  "featureRoutes": ["account/login"],
+  "linkHosts": ["www.kugou.com", "pc.service.kugou.com", "activity.kugou.com"],
+  "features": {
+    "account": ["accountProfile", "accountDetail", "accountPlaylists"],
+    "login": ["webLogin", "sessionState", "logout"],
+    "discovery": ["searchSuggestions", "searchHot", "searchDiscovery", "searchCategories", "dailySongs", "topLists"],
+    "social": ["shareLink", "comments", "floorComments"]
+  },
+  "featureRoutes": ["account/login", "account/home", "everyday", "comment"],
   "config": [
     { "key": "cookie", "label": "本人酷狗概念版登录 Cookie", "secret": true, "required": false }
   ],
   "sessionKeys": ["session", "configTag", "cookie"],
   "concurrentReadOperations": [
-    "catalog.search", "catalog.track", "lyrics.get", "playback.qualities", "playback.resolve",
+    "links.resolve", "catalog.search", "catalog.track", "catalog.tracks", "lyrics.get", "playback.qualities", "playback.resolve",
+    "track.liked", "collection.saved", "library.savedAlbums", "library.followedArtists",
     "feed.home", "feed.discover", "artist.get", "artist.tracks", "artist.albums", "album.get", "album.tracks",
     "playlist.get", "playlist.tracks", "library.createdPlaylists", "library.savedPlaylists", "library.likedTracks"
   ],
-  "concurrentReadFeatures": { "login": ["sessionState"] }
+  "concurrentReadFeatures": {
+    "account": ["accountProfile", "accountDetail", "accountPlaylists"],
+    "login": ["sessionState"], "discovery": ["searchSuggestions", "searchHot", "searchDiscovery", "searchCategories", "dailySongs", "topLists"], "social": ["shareLink", "comments", "floorComments"]
+  }
 }

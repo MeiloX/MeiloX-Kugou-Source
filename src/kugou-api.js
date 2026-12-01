@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // KuGou Concept request formats follow KuGouMusicApi (MIT). See NOTICE.
-import { artwork, positiveId } from './tracks.js';
+import { artwork, trackArtwork, positiveId } from './tracks.js';
 import { md5 } from '@noble/hashes/legacy.js';
 
 const gateway = 'https://gateway.kugou.com';
@@ -118,7 +118,7 @@ export function searchResult(body) {
     items.push({
       ref, rowIndex, title: row.SongName, artists: singers.length ? singers : artistNames(row.SingerName),
       album: album(row.AlbumName, row.AlbumID), durationMs: Math.max(0, Number(row.Duration) || 0) * 1000,
-      artworkUrl: artwork(row.Image) || artwork(row.AlbumImage),
+      artworkUrl: trackArtwork(row),
     });
   }
   return { items, total: Number(data.total), rawCount: data.lists.length };
@@ -137,10 +137,14 @@ export function trackRequest(context, ref) {
 }
 
 export function assetRequest(context, ref) {
+  return assetBatchRequest(context, [ref], true);
+}
+
+export function assetBatchRequest(context, refs, includeVariants) {
   const body = {
-    appid: appId, clientver: clientVersion, area_code: 1, behavior: 'play', relate: 1,
+    appid: appId, clientver: clientVersion, area_code: 1, behavior: 'play', relate: includeVariants ? 1 : 0,
     support_verify: 1, need_hash_offset: 1, qualities: Object.keys(levels),
-    resource: [{ type: 'audio', hash: ref.hash, album_id: ref.albumId || 0, album_audio_id: ref.albumAudioId || 0, page_id: 0 }],
+    resource: refs.map(ref => ({ type: 'audio', hash: ref.hash, album_id: ref.albumId || 0, album_audio_id: ref.albumAudioId || 0, page_id: 0 })),
   };
   return signedRequest(context, gateway + '/v2/get_res_privilege/lite', {}, { router: 'media.store.kugou.com', body });
 }
@@ -161,7 +165,7 @@ export function trackResult(body, ref) {
       ref, title: base.songname, artists: artists.length ? artists : artistNames(base.author_name),
       album: album(base.album_name || item.album_info?.album_name, base.album_id),
       durationMs: Math.max(0, Number(audio.timelength) || 0),
-      artworkUrl: artwork(item.album_info?.cover) || artwork(item.authors?.[0]?.base?.avatar),
+      artworkUrl: trackArtwork(item),
     };
   }
   const item = body.data.find(it => String(it?.hash).toLowerCase() === ref.hash);
@@ -174,7 +178,7 @@ export function trackResult(body, ref) {
     ref, title: recording.name.startsWith(prefix) ? recording.name.slice(prefix.length) : recording.name,
     artists: artistNames(recording.singername), album: album(item.albumname, item.album_id),
     durationMs: Math.max(0, Number(recording.info?.duration) || 0),
-    artworkUrl: artwork(item.info?.image) || artwork(recording.info?.image),
+    artworkUrl: artwork(item.info?.image, recording.info?.image),
   };
 }
 
