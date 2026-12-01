@@ -2,6 +2,7 @@
 import { beginComments, onCommentsResponse } from './comments.js';
 import { accountPlaylists, onAccountPlaylists } from './account.js';
 import { beginKugouAuth, kugouAccount, resumeKugouAuth } from './auth.js';
+import { beginQrLogin, onQrLoginResponse } from './qr-login.js';
 import { searchRequest, searchResult, trackRequest, trackResult, playbackRequest, playbackResult,
   levels, assetRequest, assetBatchRequest, recordingRequest, recordingAssets, beginAuthorizedPlayback, resumeAuthorizedPlayback } from './kugou-api.js';
 import { entityOperations, entitySearch, onEntityResponse } from './entities.js';
@@ -96,6 +97,7 @@ function trackOperation(operation, params, context) {
 }
 
 function onResponse(operation, response, state, context) {
+  if (operation === 'feature.invoke' && state?.qrLogin) return onQrLoginResponse(response, state, context);
   if (state?.commentAction) return onCommentsResponse(response, state, context);
   if (state?.accountPlaylists) return onAccountPlaylists(response, state, context);
   if (state?.discoveryAction) return onDiscoveryResponse(operation, response, state, context);
@@ -154,6 +156,7 @@ for (const name of ['catalog.track', 'playback.resolve', 'playback.qualities', '
 }
 operations['account.get'] = (params, context) => beginKugouAuth('account.get', params, context);
 operations['feature.invoke'] = (params, context) => {
+  if (params.feature === 'login') return beginQrLogin(params, context) ?? beginKugouAuth('feature.invoke', params, context);
   if (params.feature === 'account' && params.action === 'accountPlaylists') return accountPlaylists(params, context);
   if (params.feature === 'social') return beginComments(params, context) ?? publicFeature(params, context);
   if (params.feature === 'discovery') return publicFeature(params, context);

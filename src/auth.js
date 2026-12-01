@@ -4,6 +4,7 @@ import { artwork, catalogText } from './tracks.js';
 
 const loginUrl = 'https://m.kugou.com/loginReg.php?act=login&appid=3116&logintype=account' +
   '&url=https%3A%2F%2Fm.kugou.com%2Findex.php%3Faflogin%3Dtrue';
+const restoreUrl = 'https://m.kugou.com/index.php?aflogin=true';
 const profileUrl = 'https://gateway.kugou.com/v3/get_my_info';
 export const modulus = BigInt('0xc40a2d0da76511f3bb1cc2bbd3afbd8bea83b4d6b05b6c13eb8920c53f1af7679' +
   'b32ba0d0edb843240ef1b836efed3ee240734c14c1399fd6594d16af22f52525d14d72e0155c6dcc8638d4f' +
@@ -38,7 +39,8 @@ function readFields(input, separator, mapping, fields) {
 function normalized(fields) {
   if (!fields || typeof fields.userid !== 'string' || !/^[1-9]\d{0,15}$/.test(fields.userid) ||
       !Number.isSafeInteger(Number(fields.userid)) || !validToken(fields.token)) return null;
-  const result = { userid: fields.userid, token: fields.token };
+  // Sessions saved before QR authorization used the isolated web profile.
+  const result = { userid: fields.userid, token: fields.token, kind: fields.kind === 'qr' ? 'qr' : 'web' };
   for (const key of ['mid', 'dfid', 'vip_token']) {
     if (validToken(fields[key])) result[key] = fields[key];
   }
@@ -50,13 +52,13 @@ function validToken(value) {
   return typeof value === 'string' && /^[A-Za-z0-9._+/=~-]{1,512}$/.test(value);
 }
 
-function cookieSession(cookie) {
+function cookieFields(cookie) {
   if (typeof cookie !== 'string' || cookie.length > 16384 || /[\u0000-\u001f\u007f]/.test(cookie)) return null;
   const fields = Object.create(null);
   const mapping = { userid: 'userid', token: 'token', KuGoo: 'KuGoo', kg_mid: 'mid', KUGOU_API_MID: 'mid',
     dfid: 'dfid', kg_dfid: 'dfid', vip_token: 'vip_token', vip_type: 'vip_type' };
   if (!readFields(cookie, ';', mapping, fields) || ('appid' in fields && fields.appid !== '3116')) return null;
-  return normalized(fields);
+  return fields;
 }
 
 function configTag(context) {
@@ -67,10 +69,10 @@ export function kugouAccount(context) {
   if (context.storage?.configTag === configTag(context)) {
     try { return normalized(JSON.parse(context.storage.session)); } catch { return null; }
   }
-  return cookieSession(context.config?.cookie);
+  return normalized(cookieFields(context.config?.cookie));
 }
 
-function sessionTag(context) {
+export function sessionTag(context) {
   return md5Hex(JSON.stringify([configTag(context), context.storage?.configTag || '', context.storage?.session || '']));
 }
 
@@ -86,13 +88,29 @@ export function profileProof(session, clienttime) {
   return (power * block % modulus).toString(16).toUpperCase().padStart(256, '0');
 }
 
-function selfProfile(context, action, session) {
+function selfProfile(context, action, session, webStep) {
   const clienttime = Math.floor(Date.now() / 1000);
   const p = profileProof(session, clienttime);
   if (!p) return { error: 'INVALID_RESPONSE' };
   const request = signedRequest(context, profileUrl, { plat: 1 }, { session, router: 'usercenter.kugou.com',
     body: { visit_time: clienttime, usertype: 1, p, userid: Number(session.userid) } });
-  return { request, state: { stage: 'auth-profile', action, session, tag: sessionTag(context) } };
+  return { request, state: { stage: 'auth-profile', action, session, tag: sessionTag(context), webStep } };
+}
+
+// QR and web authorization commit through the same authenticated self-profile read.
+export function verifyQrAccount(context, data) {
+  if (typeof data?.userid !== 'string' && typeof data?.userid !== 'number') return { error: 'INVALID_RESPONSE' };
+  const session = normalized({ userid: String(data?.userid ?? ''), token: data?.token, kind: 'qr',
+    vip_token: data?.vip_token, vip_type: String(data?.vip_type ?? '') });
+  return session ? selfProfile(context, 'webLogin', session) : { error: 'INVALID_RESPONSE' };
+}
+
+function webAuthorization(context, restore) {
+  const parameters = { url: restore ? restoreUrl : loginUrl, title: '酷狗概念版', allowedHosts: ['*.kugou.com'],
+    cookieHosts: ['m.kugou.com'], cookieNames: ['KuGoo', 'kg_mid', 'kg_dfid'] };
+  if (restore) parameters.allowEmptyCookies = true;
+  return { result: { hostEffect: { type: 'web.auth', parameters },
+    continuation: { action: 'webLogin', tag: sessionTag(context), restore } } };
 }
 
 export function beginKugouAuth(operation, params, context) {
@@ -111,6 +129,7 @@ export function beginKugouAuth(operation, params, context) {
   if (params.action === 'logout') {
     const storage = { ...context.storage, configTag: configTag(context) };
     delete storage.session;
+    delete storage.qrLoginAttempt;
     return { result: true, storage };
   }
   if (params.action === 'sessionState') {
@@ -118,30 +137,35 @@ export function beginKugouAuth(operation, params, context) {
     return session ? selfProfile(context, 'sessionState', session) : { result: { authenticated: false, kind: null } };
   }
   if (params.action !== 'webLogin') return { error: 'UNSUPPORTED' };
+  const original = kugouAccount(context);
   const resumed = params.parameters?.$continuation;
-  if (!resumed) {
-    return { result: { hostEffect: { type: 'web.auth', parameters: {
-      url: loginUrl, title: '酷狗概念版', allowedHosts: ['*.kugou.com'], cookieHosts: ['m.kugou.com'],
-      cookieNames: ['KuGoo', 'kg_mid', 'kg_dfid']
-    } }, continuation: { action: 'webLogin', tag: sessionTag(context) } } };
-  }
+  if (!resumed) return webAuthorization(context, original?.kind === 'web');
   if (resumed.state?.action !== 'webLogin') return { error: 'INVALID_RESPONSE' };
   if (resumed.state.tag !== sessionTag(context)) return { error: 'CANCELLED' };
   if (!resumed.effect?.ok) {
     return { error: ['CANCELLED', 'NETWORK', 'TIMEOUT', 'PERMISSION_DENIED', 'UNSUPPORTED'].includes(resumed.effect?.code)
       ? resumed.effect.code : 'UNAVAILABLE' };
   }
+  const restore = resumed.state.restore === true && original?.kind === 'web';
   const cookies = resumed.effect.result?.cookies;
-  if (typeof cookies?.KuGoo !== 'string') return { error: 'AUTH_REQUIRED' };
-  if (cookies.KuGoo.includes(';')) return { error: 'INVALID_RESPONSE' };
+  if (!cookies || typeof cookies !== 'object' || Array.isArray(cookies)) return { error: 'INVALID_RESPONSE' };
+  if (cookies.KuGoo == null || cookies.KuGoo === '') {
+    return restore ? webAuthorization(context, false) : { error: original ? 'PERMISSION_DENIED' : 'AUTH_REQUIRED' };
+  }
+  if (typeof cookies.KuGoo !== 'string' || cookies.KuGoo.includes(';')) return { error: 'INVALID_RESPONSE' };
   const fields = ['KuGoo=' + cookies.KuGoo];
   for (const key of ['kg_mid', 'kg_dfid']) {
     if (!cookies[key]) continue;
     if (!validToken(cookies[key])) return { error: 'INVALID_RESPONSE' };
     fields.push(key + '=' + cookies[key]);
   }
-  const session = cookieSession(fields.join('; '));
-  return session ? selfProfile(context, 'webLogin', session) : { error: 'AUTH_EXPIRED' };
+  const candidate = cookieFields(fields.join('; '));
+  if (!candidate) return { error: 'INVALID_RESPONSE' };
+  if (original && candidate.userid && candidate.userid !== original.userid) return { error: 'PERMISSION_DENIED' };
+  if (restore && (!candidate.userid || !candidate.token)) return webAuthorization(context, false);
+  const session = normalized(candidate);
+  if (!session) return { error: original ? 'PERMISSION_DENIED' : 'AUTH_EXPIRED' };
+  return selfProfile(context, 'webLogin', session, restore ? 'restore' : 'form');
 }
 
 export function resumeKugouAuth(operation, response, state, context) {
@@ -151,14 +175,17 @@ export function resumeKugouAuth(operation, response, state, context) {
       !['account', 'webLogin', 'sessionState', 'accountProfile', 'accountDetail'].includes(action)) return { error: 'INVALID_RESPONSE' };
   if (sessionTag(context) !== state.tag) return { error: 'CANCELLED' };
   if (response.error) return { error: response.error === 'TIMEOUT' ? 'TIMEOUT' : 'NETWORK' };
-  if (response.status === 401) return { error: 'AUTH_EXPIRED' };
+  // A rejected web candidate must not invalidate the host's current account.
+  const rejected = state.webStep && kugouAccount(context) ? 'PERMISSION_DENIED' : 'AUTH_EXPIRED';
+  const expired = () => state.webStep === 'restore' ? webAuthorization(context, false) : { error: rejected };
+  if (response.status === 401) return expired();
   if (response.status !== 403 && !(response.status >= 200 && response.status < 300)) return { error: 'NETWORK' };
   let body;
   try { body = JSON.parse(response.body); } catch { return { error: response.status === 403 ? 'PERMISSION_DENIED' : 'INVALID_RESPONSE' }; }
   const code = Number(body?.error_code ?? 0);
   // The user center reports an expired login as 20017 and rejects an invalid
   // user/token pair with 20018. Other service errors do not revoke the login.
-  if (code === 20017 || code === 20018) return { error: 'AUTH_EXPIRED' };
+  if (code === 20017 || code === 20018) return expired();
   if (code === 20028) return { error: 'VERIFICATION_REQUIRED' };
   if (response.status === 403) return { error: 'PERMISSION_DENIED' };
   if (body?.status == null || ![0, 1].includes(Number(body.status))) return { error: 'INVALID_RESPONSE' };
@@ -170,7 +197,7 @@ export function resumeKugouAuth(operation, response, state, context) {
   // often omits userid. Keep checking every ID the service does return.
   const id = state.session.userid;
   const ids = [data.userid, data.user_id, data.userId, data.uid].filter(value => value != null);
-  if (ids.some(value => String(value) !== id)) return { error: 'AUTH_EXPIRED' };
+  if (ids.some(value => String(value) !== id)) return { error: rejected };
   const name = [data.nickname, data.nick_name, data.nickName, data.username, data.user_name, data.login_name]
     .find(value => typeof value === 'string' && value.trim());
   if (!ids.length && !name && !(Number(data.rtime) > 0)) return { error: 'INVALID_RESPONSE' };
@@ -193,12 +220,13 @@ export function resumeKugouAuth(operation, response, state, context) {
     return { result: { profile, createDays, level: profileCount(data.level) } };
   }
   if (action === 'account') return { result: account };
-  if (action === 'sessionState') return { result: { authenticated: true, kind: 'web', ...account } };
+  if (action === 'sessionState') return { result: { authenticated: true, kind: state.session.kind, ...account } };
   const session = { ...state.session };
   if (data.vip_type != null && /^\d{1,3}$/.test(String(data.vip_type))) session.vip_type = String(data.vip_type);
   if (validToken(data.vip_token)) session.vip_token = data.vip_token;
-  return { result: { authenticated: true, ...account },
-    storage: { ...context.storage, configTag: configTag(context), session: JSON.stringify(session) } };
+  const storage = { ...context.storage, configTag: configTag(context), session: JSON.stringify(session) };
+  delete storage.qrLoginAttempt;
+  return { result: { authenticated: true, ...account }, storage };
 }
 
 function profileCount(value) {

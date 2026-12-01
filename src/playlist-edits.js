@@ -2,8 +2,8 @@
 import { kugouAccount } from './auth.js';
 import { encryptedCloudRequest, encryptedCloudResponse } from './collections.js';
 import { md5Hex, recordingRequest, signedRequest, trackRequest, trackResult } from './kugou-api.js';
-import { ownsPlaylist, playlist, playlistId } from './library.js';
-import { decodeTrackId, positiveId } from './tracks.js';
+import { cloudTrackPage, ownsPlaylist, playlist, playlistId } from './library.js';
+import { cloudTrackEntry, decodeTrackId, positiveId } from './tracks.js';
 
 const gateway = 'https://gateway.kugou.com';
 const cloud = 'cloudlist.service.kugou.com';
@@ -38,7 +38,7 @@ function httpResult(response) {
   let body;
   try { body = JSON.parse(response.body); } catch { return invalid(); }
   if (!body || body.status == null) return invalid();
-  if (Number(body.status) === 1 && !Number(body.error_code || body.errcode || 0)) return body;
+  if (Number(body.status) === 1 && Number(body.error_code ?? body.errcode ?? 0) === 0) return body;
   const code = Number(body.error_code || body.errcode);
   if (code === 20017 || code === 35005) return failure('AUTH_EXPIRED');
   if (code === 20028) return failure('VERIFICATION_REQUIRED');
@@ -70,6 +70,7 @@ function first(operation, params, context) {
       return failure('UNSUPPORTED');
     }
   }
+  if (operation === 'playlist.create') input.title = input.title.trim();
   return advance(operation, input, { tag: tag(session), stage: 'index', page: 1 }, context, 0);
 }
 
@@ -98,15 +99,15 @@ function advance(operation, input, state, context, hops) {
       break;
     case 'create':
       request = cloudPost(context, session, '/cloudlist.service/v5/add_list', {
-        ...credentials, total_ver: state.totalVer || 0, name: input.title, type: 0, source: 1,
-        list_create_userid: uid, is_pri: input.privacy ? 1 : 0, from_shupinmv: 0, list_create_gid: '',
+        ...credentials, total_ver: 0, name: input.title, type: 0, source: 1,
+        list_create_userid: 0, list_create_listid: 0, is_pri: input.privacy ? 1 : 0, from_shupinmv: 0, list_create_gid: '',
       }, since, null);
       break;
     case 'tracks':
-      request = cloudPost(context, session, '/v4/get_list_all_file_v3', {
+      request = cloudPost(context, session, state.liteFiles ? '/cloudlist.service/v4/get_list_all_file' : '/v4/get_list_all_file_v3', {
         ...credentials, listid: state.listId, type: 0, page: state.page, pagesize: trackPageSize,
-        area_code: 1, allplatform: 1, show_cover: 1,
-      }, { plat: 1 });
+        area_code: 1, allplatform: 1, show_cover: 1, show_relate_goods: 0,
+      }, { plat: 1 }, state.liteFiles ? null : cloud);
       break;
     case 'metadata': {
       const refs = state.batch.map(i => decodeTrackId(input.trackIds[i]));
@@ -114,23 +115,25 @@ function advance(operation, input, state, context, hops) {
       break;
     }
     case 'add':
-      request = cloudPost(context, session, '/cloudlist.service/v6/add_song', {
-        ...credentials, listid: state.listId, list_ver: state.listVer || 0, type: 0,
+      request = cloudPost(context, session, '/cloudlist.service/v4/add_song', {
+        ...credentials, listid: state.listId, list_ver: 0, type: 0,
         slow_upload: 1, scene: 'false;null', data: state.resources,
       }, since, null);
       break;
     case 'remove':
       request = cloudPost(context, session, '/v4/delete_songs', {
-        ...credentials, listid: state.listId, list_ver: state.listVer || 0, type: 0,
+        ...credentials, listid: state.listId, list_ver: 0, type: 0,
         data: state.fileIds.map(fileid => ({ fileid })),
       });
       break;
+    case 'delete':
+      request = cloudPost(context, session, '/cloudlist.service/v3/delete_list', {
+        ...credentials, listid: state.listId, total_ver: 0, type: 0,
+      }, {}, null);
+      break;
     default: {
       let path, body;
-      if (state.stage === 'delete') {
-        path = '/v2/delete_list';
-        body = { listid: state.listId, total_ver: state.totalVer || 0, type: 0 };
-      } else if (state.stage === 'update') {
+      if (state.stage === 'update') {
         path = '/v1/modify_list';
         body = { listid: state.listId, type: 0, total_ver: state.totalVer, sort: state.sort, tags: state.tags,
           name: input.title ?? state.name, intro: input.description ?? state.intro };
@@ -160,18 +163,21 @@ function indexPage(operation, input, state, body, context, hops) {
   const data = body.data;
   if (!Array.isArray(data?.info)) return invalid();
   if (data.userid != null && String(data.userid) !== session.userid) return failure('AUTH_EXPIRED');
-  const totalVer = number(data.total_ver ?? body.total_ver);
+  const totalVer = number(data.total_ver ?? data.totalVer ?? data.list_ver ?? body.total_ver) ?? state.createVer;
   if (state.page > 1 && state.totalVer !== undefined && state.totalVer !== totalVer) return conflict();
   let target;
   const before = state.before || [];
   const found = state.found || [];
   for (const row of data.info) {
-    if (!row || !ownsPlaylist(row, session, true) || Number(row.is_def)) continue;
-    const listId = number(row.listid);
+    const listId = number(row?.listid);
     if (!listId) continue;
+    if (operation === 'playlist.create' && !state.created) {
+      before.push(listId);
+      continue;
+    }
+    if (!ownsPlaylist(row, session, true) || Number(row.is_def) || Number(row.is_del)) continue;
     if (operation === 'playlist.create' && !state.listId) {
-      if (!state.created) before.push(listId);
-      else if (row.name === input.title && !before.includes(listId)) found.push(listId);
+      if (row.name === input.title && !before.includes(listId)) found.push(listId);
     } else if (state.listId ? listId === state.listId : matchesList(row, input.playlistId, session)) {
       target = row;
       break;
@@ -181,7 +187,10 @@ function indexPage(operation, input, state, body, context, hops) {
   if (target) {
     if (state.deleted) return conflict();
     if (operation === 'playlist.create' && (!state.created || target.name !== input.title ||
-        (target.is_pri != null && Number(target.is_pri) !== Number(Boolean(input.privacy))))) return conflict();
+        (target.is_pri != null && Number(target.is_pri) !== Number(Boolean(input.privacy))))) {
+      if (state.created && !state.rechecked) return advance(operation, input, { ...state, page: 1, totalVer: undefined, rechecked: true }, context, hops);
+      return conflict();
+    }
     const id = playlistId(target, session);
     const list = playlist(target, id, session, true);
     if (!list) return invalid();
@@ -197,14 +206,20 @@ function indexPage(operation, input, state, body, context, hops) {
       return advance(operation, input, { ...stable, stage: 'update', name: target.name, intro: target.intro,
         sort: number(target.sort), tags: target.tags, created: state.created }, context, hops);
     }
-    return advance(operation, input, { ...stable, stage: 'tracks', page: 1 }, context, hops);
+    return advance(operation, input, { ...stable, stage: 'tracks', page: 1, indexedCount: number(target.count) }, context, hops);
   }
   if (data.info.length >= indexPageSize) return advance(operation, input, { ...next, page: state.page + 1 }, context, hops);
   if (state.deleted) return true;
   if (operation !== 'playlist.create') return failure('PERMISSION_DENIED');
   if (!state.created) return advance(operation, input, { ...next, stage: 'create' }, context, hops);
-  if (state.listId || found.length !== 1) return conflict();
-  return advance(operation, input, { tag: state.tag, stage: 'index', page: 1, listId: found[0], created: true }, context, hops);
+  if (!state.listId && found.length === 1) {
+    return advance(operation, input, { tag: state.tag, stage: 'index', page: 1, listId: found[0], created: true }, context, hops);
+  }
+  if (found.length > 1) return conflict();
+  // add_list can commit before get_all_list publishes its next revision. Only
+  // rescan the owner's index; never repeat the write or reuse a preexisting ID.
+  if (!state.rechecked) return advance(operation, input, { ...state, page: 1, totalVer: undefined, found: [], rechecked: true }, context, hops);
+  return conflict();
 }
 
 function rowMatches(row, ref) {
@@ -229,10 +244,17 @@ function metadataBatch(operation, input, state, context, hops) {
 }
 
 function trackPage(operation, input, state, body, context, hops) {
-  const data = body.data;
-  const rows = data?.info ?? data?.songs ?? data?.list;
-  if (!Array.isArray(rows)) return invalid();
-  const version = number(data.list_ver ?? data.list_info?.list_ver ?? body.list_ver);
+  const raw = cloudTrackPage(body.data, state.verifying ? undefined : state.indexedCount);
+  if (!raw) {
+    // The Lite cloud reader also serves this list by its owner-local ID.
+    // An ambiguous v3 page cannot establish membership on its own.
+    return state.liteFiles ? invalid() : advance(operation, input, { ...state, liteFiles: true }, context, hops);
+  }
+  if (raw.listId && raw.listId !== String(state.listId)) return invalid();
+  if (raw.userid && raw.userid !== kugouAccount(context).userid) return failure('AUTH_EXPIRED');
+  const { rows } = raw;
+  const total = raw.count ?? number(body.total);
+  const version = raw.listVer ?? number(body.list_ver);
   const listVer = state.listVer ?? version;
   if (version !== undefined && version !== listVer) return conflict();
   const refs = input.trackIds.map(decodeTrackId);
@@ -244,7 +266,7 @@ function trackPage(operation, input, state, body, context, hops) {
   for (let offset = 0; offset < rows.length; offset++) {
     const row = rows[offset];
     if (!row) return invalid();
-    const fileId = number(row.fileid);
+    const fileId = number(row.fileid ?? row.file_id);
     if (state.verifying && remove) {
       if (fileIds.includes(fileId)) return conflict();
       continue;
@@ -269,7 +291,6 @@ function trackPage(operation, input, state, body, context, hops) {
       matches[i] = true;
     }
   }
-  const total = number(data.count ?? data.total ?? body.total);
   const seen = (state.page - 1) * trackPageSize + rows.length;
   const more = total === undefined ? rows.length >= trackPageSize : seen < total;
   if (more && rows.length !== trackPageSize) return conflict();
@@ -299,14 +320,22 @@ function trackMetadata(operation, input, state, body, context, hops) {
     const track = trackResult(body, ref);
     if (track.error) return track;
     if (!track.title || positiveId(ref.albumId) && track.album?.albumId && track.album.albumId !== ref.albumId) return failure('NOT_FOUND');
-    const author = track.artists.map(value => typeof value === 'string' ? value : value.name).filter(Boolean).join('、');
-    const albumId = number(ref.albumId), recordingId = number(ref.albumAudioId);
-    if (albumId == null || recordingId == null) return failure('UNSUPPORTED');
-    resources.push({ number: 1, name: author ? author + ' - ' + track.title : track.title,
-      hash: ref.hash.toUpperCase(), album_id: albumId, mixsongid: recordingId,
-      timelen: track.durationMs, size: 0, sort: 0, bitrate: 0 });
+    resources.push(cloudTrackEntry(ref, track));
   }
   return advance(operation, input, { ...state, stage: 'add', resources }, context, hops);
+}
+
+// v5 add_list returns the new owner-local ID in data, data.info or
+// data.data. Cloud-list revisions can live outside the nested row.
+function writeReceipt(data) {
+  if (!data || typeof data !== 'object') return {};
+  const nested = data.info ?? data.data ?? data;
+  const row = Array.isArray(nested) ? (nested.length === 1 ? nested[0] : null) : nested;
+  return {
+    row, listId: number(row?.listid ?? row?.list_id ?? data.listid ?? data.list_id),
+    listVer: number(row?.list_ver ?? data.list_ver), totalVer: number(data.total_ver ?? row?.total_ver),
+    code: row?.code ?? data.code,
+  };
 }
 
 export function onPlaylistEditResponse(operation, response, stored, context) {
@@ -321,22 +350,40 @@ export function onPlaylistEditResponse(operation, response, stored, context) {
     case 'tracks': return trackPage(operation, input, state, body, context, hops);
     case 'metadata': return trackMetadata(operation, input, state, body, context, hops);
     case 'create': {
-      const listId = number(body.data?.listid);
-      if (listId && state.before.includes(listId)) return conflict();
-      return advance(operation, input, { tag: state.tag, stage: 'index', page: 1, before: state.before, created: true, listId }, context, hops);
+      const { listId, row, code, totalVer } = writeReceipt(body.data);
+      if (code != null && number(code) !== 0 || listId && state.before.includes(listId)) return conflict();
+      const creator = positiveId(row?.list_create_userid ?? row?.create_userid);
+      if (creator && creator !== session.userid || (row?.type != null && number(row.type) !== 0) ||
+          Number(row?.is_def) || Number(row?.source) === 2) return conflict();
+      if (listId && !input.description && (row?.name == null || row.name === input.title) &&
+          (row?.is_pri == null || number(row.is_pri) === Number(Boolean(input.privacy)))) {
+        // The authenticated create receipt identifies the new playlist even
+        // when the list index has not caught up yet. Keep private IDs local.
+        const created = { ...row, listid: listId, type: 0, name: input.title, is_pri: input.privacy ? 1 : 0 };
+        return playlist(created, playlistId(created, session), session, true) || invalid();
+      }
+      return advance(operation, input, { tag: state.tag, stage: 'index', page: 1, before: state.before, created: true, listId, createVer: totalVer }, context, hops);
     }
     case 'update':
-    case 'delete':
+    case 'delete': {
+      const receipt = writeReceipt(body.data);
+      if (receipt.listId && receipt.listId !== state.listId || receipt.code != null && number(receipt.code) !== 0) return conflict();
       return advance(operation, input, { tag: state.tag, stage: 'index', page: 1, listId: state.listId, created: state.created,
         updated: state.stage === 'update', deleted: state.stage === 'delete' }, context, hops);
+    }
     case 'add': {
-      const listVer = number(body.data?.list_ver ?? body.list_ver) ?? 0;
+      const receipt = writeReceipt(body.data);
+      if (receipt.listId && receipt.listId !== state.listId || receipt.code != null && number(receipt.code) !== 0) return conflict();
+      const listVer = receipt.listVer ?? 0;
       return metadataBatch(operation, input, { tag: state.tag, listId: state.listId, listVer, pending: state.pending }, context, hops);
     }
     case 'remove':
-    case 'reorder':
+    case 'reorder': {
+      const receipt = writeReceipt(body.data);
+      if (receipt.listId && receipt.listId !== state.listId || receipt.code != null && number(receipt.code) !== 0) return conflict();
       return advance(operation, input, { tag: state.tag, stage: 'tracks', page: 1, listId: state.listId,
         verifying: true, fileIds: state.fileIds }, context, hops);
+    }
     default: return invalid();
   }
 }

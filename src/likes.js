@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import { kugouAccount } from './auth.js';
 import { signedRequest, trackRequest, trackResult } from './kugou-api.js';
-import { decodeTrackId, positiveId } from './tracks.js';
+import { cloudTrackPage } from './library.js';
+import { cloudTrackEntry, decodeTrackId, positiveId } from './tracks.js';
 
 const gateway = 'https://gateway.kugou.com';
 const router = 'cloudlist.service.kugou.com';
@@ -49,13 +50,13 @@ function dispatch(context, state) {
     case 'index':
       return cloud('/v8/get_all_list', { type: 2, total_ver: 0, page: state.page, pagesize: size });
     case 'songs':
-      return cloud('/v4/get_list_all_file_v3', { type: 0, listid, page: state.page, pagesize: size,
+      return cloud(state.liteFiles ? '/cloudlist.service/v4/get_list_all_file' : '/v4/get_list_all_file_v3', { type: 0, listid, page: state.page, pagesize: size,
         area_code: 1, allplatform: 1, show_cover: 0, show_relate_goods: 0 });
     case 'metadata':
       return { request: trackRequest(context, decodeTrackId(state.ids[0])), state };
     case 'write':
       if (state.wanted) {
-        return cloud('/cloudlist.service/v6/add_song', { listid, list_ver: 0, type: 0, slow_upload: 1,
+        return cloud('/cloudlist.service/v4/add_song', { listid, list_ver: 0, type: 0, slow_upload: 1,
           scene: 'false;null', data: [state.entry] }, { last_time: Math.floor(Date.now() / 1000), last_area: 'gztx' });
       }
       return cloud('/v4/delete_songs', { listid, list_ver: 0, type: 0, data: state.fileids.map(fileid => ({ fileid: wireId(fileid) })) }, {});
@@ -79,8 +80,11 @@ function matchStrength(ref, row) {
 }
 
 function readSongs(data, state, context) {
-  const rows = data.songs ?? data.info ?? data.list;
-  if (!Array.isArray(rows)) return invalid();
+  const page = cloudTrackPage(data, state.verify ? undefined : state.indexedCount);
+  if (!page) return state.liteFiles ? invalid() : dispatch(context, { ...state, liteFiles: true });
+  if (page.listId && page.listId !== state.listid) return invalid();
+  if (page.userid && page.userid !== state.userid) return { error: 'AUTH_EXPIRED' };
+  const { rows, count: total } = page;
   const found = new Set(state.found);
   const fileids = new Set(state.fileids);
   const refs = state.ids.map(decodeTrackId);
@@ -107,8 +111,6 @@ function readSongs(data, state, context) {
     if (state.wanted) return true;
     if (state.verify) return { error: 'UNAVAILABLE' };
   }
-  const total = data.count == null ? null : Number(data.count);
-  if (total !== null && (!Number.isSafeInteger(total) || total < 0)) return invalid();
   const more = total === null ? rows.length === size : read < total;
   if (more) return rows.length ? dispatch(context, { ...state, page: state.page + 1 }) : invalid();
   if (state.operation === 'track.liked') return statusResult(state);
@@ -136,21 +138,19 @@ export function onLikeResponse(operation, response, state, context) {
     const track = trackResult(body, ref);
     if (track.error) return track;
     if (ref.albumId !== '0' && track.album?.albumId && ref.albumId !== track.album.albumId) return { error: 'NOT_FOUND' };
-    const artist = track.artists.map(credit => credit.name).join('、');
-    const entry = { number: 1, name: artist ? artist + ' - ' + track.title : track.title, hash: ref.hash,
-      size: 0, sort: 0, timelen: track.durationMs || 0, bitrate: 0,
-      album_id: wireId(positiveId(ref.albumId) || track.album?.albumId || '0'), mixsongid: wireId(ref.albumAudioId) };
+    const entry = cloudTrackEntry(ref, track);
     return dispatch(context, { ...state, entry, stage: 'write' });
   }
   if (data?.userid != null && String(data.userid) !== state.userid) return { error: 'AUTH_EXPIRED' };
   if (state.stage === 'index') {
     if (!Array.isArray(data?.info)) return invalid();
-    const lists = data.info.filter(row => row && String(row.type) === '0' && String(row.is_def) === '2' && Number(row.source) !== 2);
+    const lists = data.info.filter(row => row && !Number(row.is_del) && String(row.type) === '0' && String(row.is_def) === '2' && Number(row.source) !== 2);
     if (lists.length > 1) return invalid();
     if (lists.length) {
       const listid = positiveId(lists[0].listid);
       if (!listid || (positiveId(lists[0].list_create_userid) && String(lists[0].list_create_userid) !== state.userid)) return invalid();
-      return dispatch(context, { ...state, listid, stage: 'songs', page: 1 });
+      const indexedCount = [0, '0'].includes(lists[0].count) ? 0 : undefined;
+      return dispatch(context, { ...state, listid, indexedCount, stage: 'songs', page: 1 });
     }
     if (data.info.length === size) return dispatch(context, { ...state, page: state.page + 1 });
     if (state.operation === 'track.liked') return statusResult(state);

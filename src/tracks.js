@@ -53,6 +53,17 @@ export function catalogText(value, limit = 1000) {
   return value.trim().slice(0, limit).replace(/[\uD800-\uDBFF]$/, '');
 }
 
+// The Concept cloud library accepts the same entry for a favorite and an ordinary playlist.
+export function cloudTrackEntry(ref, track) {
+  const wireId = value => Number.isSafeInteger(Number(value)) ? Number(value) : value;
+  const credits = track.artists.map(credit => typeof credit === 'string' ? credit : credit.name).filter(Boolean).join('、');
+  return {
+    number: 1, name: credits ? credits + ' - ' + track.title : track.title, hash: ref.hash.toUpperCase(),
+    album_id: wireId(positiveId(ref.albumId) || track.album?.albumId || '0'), mixsongid: wireId(ref.albumAudioId),
+    timelen: Math.floor((track.durationMs || 0) / 1000), size: 0, sort: 0, bitrate: 0,
+  };
+}
+
 export function toHostTrack(row) {
   const trackId = encodeTrackId(row?.ref);
   const title = catalogText(row?.title);

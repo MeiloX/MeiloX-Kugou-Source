@@ -115,6 +115,53 @@ test('web login verifies the same identity, saves its device session and preserv
   assert.deepEqual(invoke('account.get', {}, conflicting), { result: null });
 });
 
+test('web recovery reuses the isolated profile, pins its owner and opens the login form at most once', () => {
+  // An unmarked, previously saved web session and its unrelated storage survive an upgrade.
+  const saved = { ...context, storage: { ...login('logout').storage, history: 'existing-history',
+    session: JSON.stringify({ userid: '42', token: 'previous-token' }) } };
+  const start = login('webLogin', {}, saved);
+  const home = start.result.hostEffect.parameters;
+  assert.equal(home.url, 'https://m.kugou.com/index.php?aflogin=true');
+  assert.equal(home.allowEmptyCookies, true);
+  assert.doesNotMatch(JSON.stringify(start.result), /previous-token/);
+  const resume = (effect, result, ctx = saved) => login('webLogin', { $continuation: {
+    state: effect.result.continuation, effect: { ok: true, result: { cookies: result } } } }, ctx);
+  const fresh = { KuGoo: 'a_id=3116&KugooID=42&t=fresh-token', kg_dfid: 'fresh-device' };
+  const other = { KuGoo: 'a_id=3116&KugooID=43&t=other-token' };
+  const verify = resume(start, fresh);
+  assert.equal(new URL(verify.request.url).pathname, '/v3/get_my_info');
+  assert.equal(verify.storage, undefined);
+  const accept = frame => {
+    const accepted = reply('feature.invoke', frame, ok(profile), saved);
+    assert.equal(accepted.result.accountId, '42');
+    assert.deepEqual(JSON.parse(accepted.storage.session), { userid: '42', token: 'fresh-token', kind: 'web', dfid: 'fresh-device' });
+    assert.equal(accepted.storage.history, saved.storage.history);
+  };
+  accept(verify);
+  assert.deepEqual(resume(start, other), { error: 'PERMISSION_DENIED' });
+  assert.deepEqual(reply('feature.invoke', verify, ok({ userid: 43 }), saved), { error: 'PERMISSION_DENIED' });
+  assert.deepEqual(reply('feature.invoke', verify, { status: 0, error_code: 20028 }, saved), { error: 'VERIFICATION_REQUIRED' });
+  assert.deepEqual(clone(plugin.onResponse('feature.invoke', { error: 'TIMEOUT' }, verify.state, saved)), { error: 'TIMEOUT' });
+  const changed = { ...saved, storage: { ...saved.storage, session: JSON.stringify({ userid: '43', token: 'new-owner' }) } };
+  assert.deepEqual(resume(start, fresh, changed), { error: 'CANCELLED' });
+  assert.deepEqual(reply('feature.invoke', verify, ok(profile), changed), { error: 'CANCELLED' });
+
+  for (const form of [resume(start, {}), resume(start, { KuGoo: 'a_id=3116&KugooID=42' }),
+    reply('feature.invoke', verify, { status: 0, error_code: 20017 }, saved),
+    clone(plugin.onResponse('feature.invoke', { status: 401 }, verify.state, saved))]) {
+    assert.equal(new URL(form.result.hostEffect.parameters.url).pathname, '/loginReg.php');
+    assert.equal(form.result.hostEffect.parameters.allowEmptyCookies, undefined);
+    assert.equal(form.storage, undefined);
+    assert.deepEqual(resume(form, {}), { error: 'PERMISSION_DENIED' });
+    assert.deepEqual(resume(form, other), { error: 'PERMISSION_DENIED' });
+    const retry = resume(form, fresh);
+    assert.deepEqual(reply('feature.invoke', retry, { status: 0, error_code: 20018 }, saved), { error: 'PERMISSION_DENIED' });
+    accept(retry);
+    assert.deepEqual(login('webLogin', { $continuation: { state: form.result.continuation,
+      effect: { ok: false, code: 'CANCELLED' } } }, saved), { error: 'CANCELLED' });
+  }
+});
+
 const highHash = 'a'.repeat(32);
 const losslessHash = 'b'.repeat(32);
 const oggHash = 'c'.repeat(32);
@@ -257,9 +304,22 @@ test('likes and playlist edits preserve release identity and require a confirmed
   const batch = 'track.liked';
   const otherId = hash + ':0:180308452';
   const read = reply(batch, invoke(batch, { trackIds: [id, otherId] }, configured), index, configured);
+  const fallback = reply(batch, read, ok({ listid: 6 }), configured);
+  assert.equal(new URL(fallback.request.url).pathname, '/cloudlist.service/v4/get_list_all_file');
+  assert.deepEqual(reply(batch, fallback, ok({ data: { listid: 6, userid: 42, count: 0 } }), configured).items,
+    [{ trackId: id, liked: false }, { trackId: otherId, liked: false }]);
+  assert.equal(reply(batch, fallback, ok({ data: { listid: 7, count: 0 } }), configured).error, 'INVALID_RESPONSE');
   assert.deepEqual(reply(batch, read, page([other]), configured).items,
     [{ trackId: id, liked: false }, { trackId: otherId, liked: true }]);
   const op = 'track.like';
+  const add = reply(op, invoke(op, { trackId: id, liked: true }, configured), index, configured);
+  const catalog = reply(op, add, page([]), configured);
+  const adding = reply(op, catalog, ok([{ __status: 1, base: { album_audio_id: 180308451, songname: 'Song' },
+    audio_info: { hash, timelength: 274500 }, authors: [{ base: { author_name: 'Singer' } }] }]), configured);
+  assert.equal(new URL(adding.request.url).pathname, '/cloudlist.service/v4/add_song');
+  const [entry] = JSON.parse(adding.request.body).data;
+  assert.deepEqual([entry.name, entry.timelen, entry.hash], ['Singer - Song', 274, hash.toUpperCase()]);
+
   const scan = reply(op, invoke(op, { trackId: id, liked: false }, configured), index, configured);
   const write = reply(op, scan, page([other, song]), configured);
   assert.deepEqual(JSON.parse(write.request.body).data, [{ fileid: 15 }]);
@@ -270,6 +330,98 @@ test('likes and playlist edits preserve release identity and require a confirmed
   const attempt = invoke(remove, { playlistId: 'cloud:42:6:0' }, configured);
   assert.equal(reply(remove, attempt, index, configured).error, 'PERMISSION_DENIED');
   assert.equal(invoke(remove, { playlistId: 'cloud:43:6:0' }, configured).error, 'PERMISSION_DENIED');
+});
+
+test('creating a playlist uses its fresh owner-local receipt and never repeats the write', () => {
+  const op = 'playlist.create';
+  const input = { title: 'Example', type: 'NORMAL', privacy: true };
+  const existing = { name: 'Example', type: 0, listid: 17, is_pri: 1 };
+  const created = { name: 'Example', type: 0, listid: 18, is_pri: 1 };
+  const index = rows => ok({ userid: 42, total_ver: 5, info: rows });
+  const request = reply(op, invoke(op, input, configured), index([existing]), configured);
+  const data = JSON.parse(request.request.body);
+  assert.equal(new URL(request.request.url).pathname, '/cloudlist.service/v5/add_list');
+  assert.deepEqual([data.userid, data.total_ver, data.type, data.source, data.is_pri, data.list_create_userid, data.list_create_listid],
+    [42, 0, 0, 1, 1, 0, 0]);
+  for (const receipt of [{ info: created, total_ver: 6 }, { data: { list_id: '18' } }, { info: [{ listid: 18 }] }]) {
+    const result = reply(op, request, ok(receipt), configured);
+    assert.equal(result.playlistId, 'cloud:42:18:0');
+    assert.equal(result.title, 'Example');
+    assert.ok(result.editableActions.includes('addTracks'));
+  }
+  assert.equal(reply(op, request, ok({ info: { listid: 17 } }), configured).error, 'UNAVAILABLE');
+  assert.equal(reply(op, request, ok({ info: { listid: 18, code: 2 } }), configured).error, 'UNAVAILABLE');
+  assert.equal(reply(op, request, ok({ info: { listid: 18, list_create_userid: 77 } }), configured).error, 'UNAVAILABLE');
+
+  function read(frame, rows) {
+    if (frame.hostEffect) frame = invoke(op, { ...input, $continuation: { state: frame.continuation, effect: { ok: true } } }, configured);
+    assert.equal(new URL(frame.request.url).pathname, '/v8/get_all_list');
+    return reply(op, frame, index(rows), configured);
+  }
+  let frame = reply(op, request, ok({ total_ver: 6 }), configured);
+  frame = read(frame, [existing]);
+  frame = read(frame, [created, existing]);
+  assert.equal(read(frame, [created, existing]).playlistId, 'cloud:42:18:0');
+});
+
+test('editable public and private playlists keep the requested identity and expose only verified own actions', () => {
+  const op = 'playlist.get';
+  const publicId = 'collection_3_42_18_0';
+  const owned = { name: 'Mine', listid: 18, type: 0, global_collection_id: publicId, list_create_userid: 42, is_publish: 1 };
+  for (const playlistId of [publicId, 'cloud:42:18:0']) {
+    const request = invoke(op, { playlistId }, configured);
+    const result = reply(op, request, ok({ userid: 42, info: [owned] }), configured);
+    assert.equal(result.playlistId, playlistId);
+    assert.ok(result.editableActions.includes('delete'));
+  }
+  const guest = invoke(op, { playlistId: publicId });
+  const detail = reply(op, guest, ok({ list_info: owned }));
+  assert.equal(detail.playlistId, publicId);
+  assert.equal(detail.editableActions, undefined);
+  const empty = reply('playlist.tracks', invoke('playlist.tracks', { playlistId: 'cloud:42:18:0' }, configured),
+    ok({ listid: 18, count: 0 }), configured);
+  assert.deepEqual(empty, { items: [], hasMore: false, nextCursor: null });
+});
+
+test('edits add the exact recording to an empty owned list and confirm add, remove and delete independently', () => {
+  const owner = { listid: 18, type: 0, is_pri: 1, name: 'Mine', count: 0 };
+  const index = rows => ok({ userid: 42, total_ver: 9, info: rows });
+  const input = { playlistId: 'cloud:42:18:0', trackIds: [id] };
+  const track = { hash, add_mixsongid: 180308451, file_id: 38 };
+  const tracks = ok({ userid: 42, listid: 18, count: 1, songs: [track] });
+  const add = 'playlist.addTracks';
+  let frame = reply(add, invoke(add, input, configured), index([owner]), configured);
+  assert.equal(reply(add, frame, ok({ listid: 27, count: 0 }), configured).error, 'INVALID_RESPONSE');
+  const alternate = reply(add, frame, ok({ count: 1 }), configured);
+  assert.equal(new URL(alternate.request.url).pathname, '/cloudlist.service/v4/get_list_all_file');
+  assert.equal(reply(add, alternate, ok({ count: 1 }), configured).error, 'INVALID_RESPONSE');
+  frame = reply(add, frame, ok({ listid: 18 }), configured);
+  frame = reply(add, frame, ok([{ __status: 1, base: { album_audio_id: 180308451, songname: '李白', author_name: '李荣浩' },
+    audio_info: { hash, timelength: 273000 } }]), configured);
+  assert.equal(new URL(frame.request.url).pathname, '/cloudlist.service/v4/add_song');
+  const resource = JSON.parse(frame.request.body).data[0];
+  assert.deepEqual([resource.mixsongid, resource.timelen], [180308451, 273]);
+  frame = reply(add, frame, ok({ listid: 18, list_ver: 10, data: [{ fileid: 38 }] }), configured);
+  assert.equal(frame.hostEffect.type, 'source.continue');
+  frame = invoke(add, { ...input, $continuation: { effect: { ok: true }, state: frame.continuation } }, configured);
+  assert.equal(reply(add, frame, tracks, configured), true);
+  assert.equal(reply(add, frame, ok({ count: 0 }), configured).error, 'UNAVAILABLE');
+
+  const remove = 'playlist.removeTracks';
+  frame = reply(remove, invoke(remove, input, configured), index([{ ...owner, count: 1 }]), configured);
+  frame = reply(remove, frame, tracks, configured);
+  assert.deepEqual(JSON.parse(frame.request.body).data, [{ fileid: 38 }]);
+  frame = reply(remove, frame, ok({ info: { listid: 18, code: 0 } }), configured);
+  assert.equal(reply(remove, frame, ok({ count: 0 }), configured), true);
+  assert.equal(reply(remove, frame, tracks, configured).error, 'UNAVAILABLE');
+
+  const del = 'playlist.delete';
+  frame = reply(del, invoke(del, { playlistId: input.playlistId }, configured), index([owner]), configured);
+  assert.equal(new URL(frame.request.url).pathname, '/cloudlist.service/v3/delete_list');
+  assert.equal(JSON.parse(frame.request.body).type, 0);
+  frame = reply(del, frame, ok({ total_ver: 11, info: { listid: 18, code: 0 } }), configured);
+  assert.equal(reply(del, frame, index([]), configured), true);
+  assert.equal(reply(del, frame, index([owner]), configured).error, 'UNAVAILABLE');
 });
 
 test('collection membership keeps albums, subscriptions and owned playlists distinct', () => {
@@ -296,4 +448,94 @@ test('public links round-trip without exposing private playlist identifiers', ()
   }
   assert.equal(share('Playlist', 'cloud:42:3:0'), null);
   assert.equal(invoke('links.resolve', { url: 'https://www.kugou.com.example.org/yy/album/single/968143.html' }), null);
+});
+
+test('official QR login verifies the approved identity and restricts reauthorization to the current account', async () => {
+  const { beginQrLogin, onQrLoginResponse } = await import('./src/qr-login.js');
+  const { kugouAccount } = await import('./src/auth.js');
+  const initial = { ...configured, secureRandomBase64: 'a'.repeat(128) };
+  const action = (name, ctx, ticket) => beginQrLogin({ feature: 'login', action: name, parameters: { ticket } }, ctx);
+  const receive = (state, data, ctx, status = 200) => onQrLoginResponse({ status, body: JSON.stringify(data) }, state, ctx);
+  const issued = action('startQrLogin', initial);
+  const key = '11111111-aaaa-bbbb-cccc-1234567890ab';
+  const first = receive(issued.state, ok({ qrcode: key, url: 'https://example.invalid/' }), initial);
+  const { ticket, url } = first.result;
+  assert.equal(url, 'https://h5.kugou.com/apps/loginQRCode/html/index.html?appid=3116&qrcode=' + key);
+  assert.notEqual(ticket, key);
+  const stored = JSON.parse(first.storage.qrLoginAttempt);
+  assert.deepEqual(Object.keys(stored).sort(), ['digest', 'owner']);
+  assert.match(stored.digest, /^[a-f0-9]{64}$/);
+  assert.equal(first.storage.qrLoginAttempt.includes(key), false);
+  assert.equal(first.storage.qrLoginAttempt.includes(ticket), false);
+  assert.equal(receive(issued.state, ok({ qrcode: 'https://example.invalid' }), initial).error, 'INVALID_RESPONSE');
+  const ctx = { ...initial, storage: first.storage };
+  assert.equal(kugouAccount(ctx).userid, '42');
+  assert.equal(action('pollQrLogin', ctx, key).error, 'CANCELLED');
+  assert.equal(action('pollQrLogin', ctx, ticket.replace(key, '99999999-aaaa-bbbb-cccc-1234567890ab')).error, 'CANCELLED');
+  const poll = action('pollQrLogin', ctx, ticket);
+  assert.equal(JSON.stringify(poll.state).includes(key), false);
+  const endpoint = new URL(poll.request.url);
+  assert.equal(endpoint.origin + endpoint.pathname, 'https://login-user.kugou.com/v2/get_userinfo_qrcode');
+  assert.equal(endpoint.searchParams.get('qrcode'), key);
+  assert.equal(endpoint.searchParams.has('token'), false);
+  const credentials = { userid: 42, token: 'synthetic-approved-session' };
+  for (const [wire, state] of [[1, 'pending'], [2, 'scanned']]) {
+    assert.deepEqual(receive(poll.state, ok({ status: wire, ...credentials }), ctx), { result: { state, authenticated: false } });
+  }
+  assert.equal(receive(poll.state, ok({ status: 3 }), ctx).error, 'UNAVAILABLE');
+  assert.equal(receive(poll.state, ok({ status: [4], ...credentials }), ctx).error, 'UNAVAILABLE');
+  assert.equal(receive(poll.state, ok({ status: 4 }), ctx).error, 'INVALID_RESPONSE');
+  assert.equal(receive(poll.state, ok({ status: 4, ...credentials }), ctx, 403).error, 'PERMISSION_DENIED');
+  assert.equal(receive(poll.state, { status: 0, error_code: 20028 }, ctx).error, 'VERIFICATION_REQUIRED');
+  assert.deepEqual(receive(poll.state, ok({ status: 4, ...credentials, userid: 77 }), ctx), { error: 'PERMISSION_DENIED' });
+
+  const check = receive(poll.state, ok({ status: 4, ...credentials }), ctx);
+  assert.equal(new URL(check.request.url).pathname, '/v3/get_my_info');
+  assert.equal(check.storage, undefined);
+  assert.deepEqual(receive(check.state, ok({ userid: 77 }), ctx), { error: 'PERMISSION_DENIED' });
+  assert.deepEqual(receive(check.state, { status: 0, error_code: 20017 }, ctx), { error: 'PERMISSION_DENIED' });
+  assert.deepEqual(receive(check.state, {}, ctx, 401), { error: 'PERMISSION_DENIED' });
+  const accepted = receive(check.state, ok(profile), ctx);
+  assert.deepEqual(accepted.result, { state: 'authenticated', authenticated: true });
+  const approved = { ...ctx, storage: accepted.storage };
+  assert.equal(kugouAccount(approved).token, credentials.token);
+  assert.equal(kugouAccount(approved).kind, 'qr');
+  assert.equal(reply('feature.invoke', login('sessionState', {}, approved), ok(profile), approved).result.kind, 'qr');
+  const web = login('webLogin', {}, approved).result;
+  assert.equal(new URL(web.hostEffect.parameters.url).pathname, '/loginReg.php');
+  assert.equal(web.hostEffect.parameters.allowEmptyCookies, undefined);
+  assert.deepEqual(login('webLogin', { $continuation: { state: web.continuation,
+    effect: { ok: true, result: { cookies: { KuGoo: 'a_id=3116&KugooID=77&t=old-cookie' } } } } }, approved),
+    { error: 'PERMISSION_DENIED' });
+  assert.equal(accepted.storage.qrLoginAttempt, undefined);
+
+  const approveAs = (owner, userid) => {
+    const start = action('startQrLogin', owner);
+    const issued = receive(start.state, ok({ qrcode: key }), owner);
+    const current = { ...owner, storage: issued.storage };
+    const waiting = action('pollQrLogin', current, issued.result.ticket);
+    return { current, checked: receive(waiting.state, ok({ status: 4, ...credentials, userid }), current) };
+  };
+  const persisted = approveAs(approved, 77);
+  assert.deepEqual(persisted.checked, { error: 'PERMISSION_DENIED' });
+  assert.equal(kugouAccount(persisted.current).userid, '42');
+  const guest = approveAs({ ...context, secureRandomBase64: initial.secureRandomBase64 }, 77);
+  assert.equal(guest.checked.storage, undefined);
+  assert.deepEqual(receive(guest.checked.state, ok(profile), guest.current), { error: 'AUTH_EXPIRED' });
+  const firstLogin = receive(guest.checked.state, ok({ userid: 77 }), guest.current);
+  assert.deepEqual(firstLogin.result, { state: 'authenticated', authenticated: true });
+  assert.equal(kugouAccount({ ...guest.current, storage: firstLogin.storage }).userid, '77');
+
+  const expired = receive(poll.state, ok({ status: 0 }), ctx);
+  assert.equal(expired.result.state, 'expired');
+  assert.equal(kugouAccount({ ...ctx, storage: expired.storage }).userid, '42');
+  const replaced = action('startQrLogin', { ...ctx, secureRandomBase64: 'b'.repeat(128) });
+  const next = receive(replaced.state, ok({ qrcode: '22222222-aaaa-bbbb-cccc-1234567890ab' }), ctx);
+  const newer = { ...ctx, storage: next.storage };
+  assert.equal(action('cancelQrLogin', newer, ticket).storage, undefined);
+  assert.equal(receive(check.state, ok(profile), newer).error, 'CANCELLED');
+  assert.equal(action('pollQrLogin', { ...ctx, config: {} }, ticket).error, 'CANCELLED');
+  const cancelled = action('cancelQrLogin', newer, next.result.ticket);
+  assert.equal(cancelled.storage.qrLoginAttempt, undefined);
+  assert.equal(kugouAccount({ ...newer, storage: cancelled.storage }).userid, '42');
 });
