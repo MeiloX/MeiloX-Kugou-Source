@@ -3,7 +3,7 @@
   "providerId": "kugou",
   "name": "酷狗概念版",
   "author": "MeiloX contributors",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "apiVersion": 2,
   "entry": "index.js",
   "description": "搜索酷狗歌曲，查看歌词和歌单，使用本人酷狗概念版账号的播放权益。",

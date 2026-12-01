@@ -93,11 +93,20 @@ test('web login verifies the same identity, saves its device session and preserv
   assert.equal(verifiedUrl.searchParams.get('dfid'), 'web-dfid');
   assert.equal(reply('feature.invoke', verify, ok({ ...profile, userid: 43 })).error, 'AUTH_EXPIRED');
   assert.equal(reply('feature.invoke', verify, { status: 0, error_code: 20018 }).error, 'AUTH_EXPIRED');
-  const success = reply('feature.invoke', verify, ok(profile));
+  const self = { nickname: 'Test account', gender: 1, fans: 2, follows: 5, rtime: 1500000000 };
+  assert.equal(reply('feature.invoke', verify, ok({ ...self, uid: 43 })).error, 'AUTH_EXPIRED');
+  assert.equal(reply('feature.invoke', verify, ok({ ...self, userid: 42, uid: 43 })).error, 'AUTH_EXPIRED');
+  assert.equal(reply('feature.invoke', verify, ok({})).error, 'INVALID_RESPONSE');
+  const success = reply('feature.invoke', verify, ok(self));
   assert.deepEqual(success.result, { authenticated: true, accountId: '42', displayName: 'Test account' });
   const web = { ...context, storage: success.storage };
   const result = reply('account.get', invoke('account.get', {}, web), ok(profile), web);
   assert.equal(result.result.accountId, '42');
+  const accountRequest = invoke('account.get', {}, web);
+  assert.deepEqual(reply('account.get', accountRequest, ok(self), web).result, result.result);
+  const stateRequest = login('sessionState', {}, web);
+  assert.deepEqual(reply('feature.invoke', stateRequest, ok(self), web).result,
+    { authenticated: true, kind: 'web', accountId: '42', displayName: 'Test account' });
   assert.equal(login('webLogin', { $continuation: { ...resumed, effect: { ok: false, code: 'CANCELLED' } } }).error, 'CANCELLED');
   const loggedOut = login('logout', {}, configured);
   assert.deepEqual(invoke('account.get', {}, { ...configured, storage: loggedOut.storage }), { result: null });

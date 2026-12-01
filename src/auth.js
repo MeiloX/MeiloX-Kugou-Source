@@ -151,13 +151,19 @@ export function resumeKugouAuth(operation, response, state, context) {
     return { error: Number(body?.status) === 0 ? 'AUTH_EXPIRED' : 'INVALID_RESPONSE' };
   }
   const data = body.data;
-  const id = String(data?.userid ?? data?.user_id ?? data?.userId ?? '');
-  if (!id) return { error: 'INVALID_RESPONSE' };
-  if (id !== state.session.userid) return { error: 'AUTH_EXPIRED' };
-  const name = data.nickname || data.nick_name || data.username || data.user_name;
-  const displayName = typeof name === 'string' && name.trim() ? name.trim().slice(0, 1000) : id;
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return { error: 'INVALID_RESPONSE' };
+
+  // get_my_info authenticates the submitted userid and token. Its self profile
+  // often omits userid. Keep checking every ID the service does return.
+  const id = state.session.userid;
+  const ids = [data.userid, data.user_id, data.userId, data.uid].filter(value => value != null);
+  if (ids.some(value => String(value) !== id)) return { error: 'AUTH_EXPIRED' };
+  const name = [data.nickname, data.nick_name, data.nickName, data.username, data.user_name, data.login_name]
+    .find(value => typeof value === 'string' && value.trim());
+  if (!ids.length && !name && !(Number(data.rtime) > 0)) return { error: 'INVALID_RESPONSE' };
+  const displayName = name ? name.trim().slice(0, 1000) : id;
   const account = { accountId: id, displayName };
-  const pic = data.pic || data.userpic || data.user_pic || data.avatar;
+  const pic = data.pic || data.pic_url || data.photo || data.userpic || data.user_pic || data.avatar || data.imgurl;
   if (typeof pic === 'string' && /^https?:\/\/([\w-]+\.)*(kugou\.com|kgimg\.com)\//i.test(pic)) {
     account.avatarUrl = pic.replace(/^http:/i, 'https:');
   }
