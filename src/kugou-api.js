@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // KuGou Concept request formats follow KuGouMusicApi (MIT). See NOTICE.
+import { artwork, positiveId } from './tracks.js';
 import { md5 } from '@noble/hashes/legacy.js';
 
 const gateway = 'https://gateway.kugou.com';
@@ -9,7 +10,7 @@ const androidSalt = 'LnT6xpN3khm36zse0QzvmgTZ3waWdRSA';
 const webSalt = 'NVPh5oo715z5DIWAeQlhMDsWXXQV4hwt';
 const trackerSalt = '185672dd44712f60bb1736df5a377e82';
 const hashPattern = /^[a-f0-9]{32}$/i;
-const levels = { '128': 'standard', '320': 'exhigh', flac: 'lossless' };
+export const levels = { '128': 'standard', '320': 'exhigh', flac: 'lossless', high: 'hires' };
 const formats = { mp3: 'audio/mpeg', flac: 'audio/flac', ogg: 'audio/ogg', m4a: 'audio/mp4' };
 const error = code => ({ error: code });
 
@@ -27,7 +28,7 @@ export function md5Hex(value) {
   return Array.from(md5(Uint8Array.from(bytes)), byte => byte.toString(16).padStart(2, '0')).join('');
 }
 
-function midFor(context, session) {
+export function midFor(context, session) {
   if (session?.mid) return String(session.mid);
   if (context.storage?.mid) return String(context.storage.mid);
   const deviceId = context.device?.installationId || context.secureRandomBase64 || '';
@@ -76,16 +77,6 @@ export function searchRequest(context, query, page, pageSize) {
   }, { router: 'complexsearch.kugou.com' });
 }
 
-function positiveId(value) {
-  return /^[1-9]\d{0,19}$/.test(String(value)) ? String(value) : '';
-}
-
-function artwork(value) {
-  return typeof value === 'string' &&
-    /^https?:\/\/(?:imge|imgecdn|img[1-9]?|singerimg)\.kugou\.com\/[^\s\\#]+$/i.test(value)
-    ? value.replace(/^http:/i, 'https:').replace(/\{size\}/g, '400') : '';
-}
-
 function artist(name, id) {
   const result = { name: String(name || '').trim() };
   const artistId = positiveId(id);
@@ -102,11 +93,6 @@ function album(title, id) {
   const albumId = positiveId(id);
   if (albumId) result.albumId = albumId;
   return result;
-}
-
-function qualities(normal, high, lossless) {
-  return [['128', normal], ['320', high], ['flac', lossless]]
-    .filter(([, hash]) => hashPattern.test(hash || '')).map(([quality]) => quality);
 }
 
 function apiError(body) {
@@ -132,25 +118,29 @@ export function searchResult(body) {
     items.push({
       ref, rowIndex, title: row.SongName, artists: singers.length ? singers : artistNames(row.SingerName),
       album: album(row.AlbumName, row.AlbumID), durationMs: Math.max(0, Number(row.Duration) || 0) * 1000,
-      artworkUrl: artwork(row.Image) || artwork(row.AlbumImage), qualities: qualities(row.FileHash, row.HQFileHash, row.SQFileHash),
+      artworkUrl: artwork(row.Image) || artwork(row.AlbumImage),
     });
   }
   return { items, total: Number(data.total), rawCount: data.lists.length };
 }
 
+export function recordingRequest(context, ids) {
+  return signedRequest(context, gateway + '/kmr/v2/audio', {}, {
+    router: 'openapi.kugou.com', headers: { 'KG-TID': '238' },
+    body: { data: ids.map(entity_id => ({ entity_id })), fields: 'base,album_info,authors.base,audio_info' },
+  });
+}
+
 export function trackRequest(context, ref) {
-  const recording = positiveId(ref.albumAudioId);
-  if (recording) {
-    return signedRequest(context, gateway + '/kmr/v2/audio', {}, {
-      router: 'openapi.kugou.com', headers: { 'KG-TID': '238' },
-      body: { data: [{ entity_id: recording }], fields: 'base,album_info,authors.base,audio_info' },
-    });
-  }
-  // Some older playlist entries only identify a file by its hash.
+  const id = positiveId(ref.albumAudioId);
+  return id ? recordingRequest(context, [id]) : assetRequest(context, ref);
+}
+
+export function assetRequest(context, ref) {
   const body = {
     appid: appId, clientver: clientVersion, area_code: 1, behavior: 'play', relate: 1,
     support_verify: 1, need_hash_offset: 1, qualities: Object.keys(levels),
-    resource: [{ type: 'audio', hash: ref.hash, album_id: ref.albumId || 0, page_id: 0 }],
+    resource: [{ type: 'audio', hash: ref.hash, album_id: ref.albumId || 0, album_audio_id: ref.albumAudioId || 0, page_id: 0 }],
   };
   return signedRequest(context, gateway + '/v2/get_res_privilege/lite', {}, { router: 'media.store.kugou.com', body });
 }
@@ -172,7 +162,6 @@ export function trackResult(body, ref) {
       album: album(base.album_name || item.album_info?.album_name, base.album_id),
       durationMs: Math.max(0, Number(audio.timelength) || 0),
       artworkUrl: artwork(item.album_info?.cover) || artwork(item.authors?.[0]?.base?.avatar),
-      qualities: qualities(audio.hash, audio.hash_320, audio.hash_flac),
     };
   }
   const item = body.data.find(it => String(it?.hash).toLowerCase() === ref.hash);
@@ -186,7 +175,6 @@ export function trackResult(body, ref) {
     artists: artistNames(recording.singername), album: album(item.albumname, item.album_id),
     durationMs: Math.max(0, Number(recording.info?.duration) || 0),
     artworkUrl: artwork(item.info?.image) || artwork(recording.info?.image),
-    qualities: Object.keys(levels).filter(level => [recording, ...variants].some(it => it?.quality === level && hashPattern.test(it.hash))),
   };
 }
 
@@ -209,27 +197,70 @@ export function playbackRequest(context, ref, quality, session) {
   return signedRequest(context, gateway + '/v6/priv_url', {}, { router: 'tracker.kugou.com', session, body });
 }
 
-export function playbackResult(body, quality) {
+function sameRecording(item, ref) {
+  const id = positiveId(item?.album_audio_id);
+  const albumId = positiveId(item?.album_id);
+  return (!positiveId(ref.albumAudioId) || id === ref.albumAudioId) &&
+    (!positiveId(ref.albumId) || !albumId || albumId === ref.albumId);
+}
+
+export function recordingAssets(body, ref) {
+  const failed = apiError(body);
+  if (failed) return failed;
+  if (!Array.isArray(body.data)) return error('INVALID_RESPONSE');
+  const row = body.data.find(item => item?.type === 'audio' && sameRecording(item, ref) &&
+    String(item.hash).toLowerCase() === ref.hash);
+  if (!row) return error('NOT_FOUND');
+  const assets = [];
+  function add(quality, hash, ext, size) {
+    if (!hashPattern.test(hash || '') || !Object.hasOwn(formats, ext)) return;
+    if ((quality === 'flac' || quality === 'high') !== (ext === 'flac')) return;
+    const digest = hash.toLowerCase();
+    if (!assets.some(asset => asset.hash === digest && asset.ext === ext)) {
+      assets.push({ quality, hash: digest, ext, size: Number(size) || 0 });
+    }
+  }
+  const variants = [row, ...(Array.isArray(row.relate_goods) ? row.relate_goods : [])];
+  // A duplicated file belongs to its lowest confirmed tier.
+  for (const quality of Object.keys(levels)) {
+    for (const item of variants) {
+      if (item?.type !== 'audio' || String(item.quality) !== quality || !sameRecording(item, ref)) continue;
+      add(quality, item.hash, String(item.info?.extname || '').toLowerCase(), item.info?.filesize);
+      if (quality === '128' || quality === '320') {
+        const prefix = 'ogg_' + quality;
+        add(quality, item.trans_param?.[prefix + '_hash'], 'ogg', item.trans_param?.[prefix + '_filesize']);
+      }
+    }
+  }
+  return assets;
+}
+
+function confirmedStream(assets, hash, ext, size, urls) {
+  const asset = assets.find(item => item.hash === String(hash).toLowerCase() && item.ext === ext &&
+    (!size || !item.size || Number(size) === item.size));
+  if (!asset || !Array.isArray(urls)) return null;
+  const uri = urls.find(candidate => typeof candidate === 'string' &&
+    /^https:\/\/webfs(?:\.[a-z0-9-]+)?\.kugou\.com\/[^\s\\#]+$/i.test(candidate) &&
+    candidate.split('?')[0].toLowerCase().endsWith('.' + ext));
+  if (!uri) return null;
+  const stream = { uri, mimeType: formats[ext], quality: levels[asset.quality], contentId: asset.hash, cachePolicy: 'NO_STORE' };
+  if (Number.isSafeInteger(size) && size > 0) stream.contentLength = size;
+  return stream;
+}
+
+export function playbackResult(body, state) {
   const failed = apiError(body);
   if (failed) return failed;
   if (!Array.isArray(body.data)) return error('INVALID_RESPONSE');
   for (const item of body.data) {
-    for (const asset of [item, ...(Array.isArray(item?.relate_goods) ? item.relate_goods : [])]) {
+    if (!item || !sameRecording(item, state.ref)) continue;
+    for (const asset of [item, ...(Array.isArray(item.relate_goods) ? item.relate_goods : [])]) {
       const info = asset?.info;
-      if (String(asset?.quality) !== quality || Number(asset.status) !== 1 || !info ||
-          Number(info.tracker_status) !== 1 || info.tracker_type !== 'full') continue;
-      const ext = String(info.extname).toLowerCase();
-      if (!Object.prototype.hasOwnProperty.call(formats, ext) || !Array.isArray(info.tracker_url)) continue;
-      // en_tracker_url and climax_info carry encrypted assets and previews.
-      // Both seed flags can be present on an ordinary, playable MP3.
-      const uri = info.tracker_url.find(candidate => typeof candidate === 'string' &&
-        /^https:\/\/webfs(?:\.[a-z0-9-]+)?\.kugou\.com\/[^\s\\#]+$/i.test(candidate) &&
-        candidate.split('?')[0].toLowerCase().endsWith('.' + ext));
-      if (!uri) continue;
-      const stream = { uri, mimeType: formats[ext], quality: levels[quality], cachePolicy: 'NO_STORE' };
-      if (Number.isSafeInteger(info.filesize) && info.filesize > 0) stream.contentLength = info.filesize;
-      if (hashPattern.test(asset.hash)) stream.contentId = asset.hash.toLowerCase();
-      return stream;
+      if (!sameRecording(asset, state.ref) || Number(asset?.status) !== 1 ||
+          Number(info?.tracker_status) !== 1 || info.tracker_type !== 'full') continue;
+      if (asset !== item && String(asset.quality) !== state.quality) continue;
+      const stream = confirmedStream(state.assets, asset.hash, String(info.extname).toLowerCase(), info.filesize, info.tracker_url);
+      if (stream && stream.quality === levels[asset.quality]) return stream;
     }
   }
   return error('UNAVAILABLE');
@@ -239,7 +270,7 @@ function sessionTag(session) {
   return md5Hex(JSON.stringify([session.userid, session.token, session.mid || '', session.dfid || '']));
 }
 
-export function beginAuthorizedPlayback(context, ref, quality, session) {
+export function beginAuthorizedPlayback(context, ref, quality, session, assets) {
   if (!session?.userid || !session.token) return error('AUTH_REQUIRED');
   if (!Object.prototype.hasOwnProperty.call(levels, quality)) return error('UNSUPPORTED');
   const mid = midFor(context, session);
@@ -247,7 +278,7 @@ export function beginAuthorizedPlayback(context, ref, quality, session) {
     request: signedRequest(context, gateway + '/v1/user_verify', { module_id: 51 }, {
       router: 'trackercdngz.kugou.com', session: { ...session, mid },
     }),
-    state: { stage: 'playback-verify', ref, quality, mid, sessionTag: sessionTag(session) },
+    state: { stage: 'playback-verify', ref, quality, assets, mid, sessionTag: sessionTag(session) },
   };
 }
 
@@ -255,32 +286,21 @@ function authGrant(value) {
   return typeof value === 'string' && /^[a-zA-Z0-9_/.+=~-]{1,1024}$/.test(value);
 }
 
-function authorizedStream(body, quality) {
-  if (Number(body.priv_status) !== 1 || (Array.isArray(body.fail_process) && body.fail_process.length)) {
+function authorizedStream(body, assets) {
+  if (Number(body.priv_status) !== 1 || (Array.isArray(body.fail_process) ? body.fail_process.length : Number(body.fail_process))) {
     return error('UNAVAILABLE');
   }
-  const ext = String(body.extName || '').toLowerCase();
-  if (!Object.prototype.hasOwnProperty.call(formats, ext) || !Array.isArray(body.url)) return error('UNAVAILABLE');
-  const candidates = body.url.concat(Array.isArray(body.backupUrl) ? body.backupUrl : []);
-  const uri = candidates.find(candidate => {
-    if (typeof candidate !== 'string' || !/^https:\/\/webfs(?:\.[a-z0-9-]+)?\.kugou\.com\/[^\s\\#]+$/i.test(candidate)) {
-      return false;
-    }
-    const path = candidate.split('?')[0].toLowerCase();
-    return path.includes('/full/') && path.endsWith('.' + ext) && path.split('/').pop().includes('_qu' + quality + '_');
-  });
-  if (!uri) return error('UNAVAILABLE');
-  const stream = { uri, mimeType: formats[ext], quality: levels[quality], cachePolicy: 'NO_STORE' };
-  if (Number.isSafeInteger(body.fileSize) && body.fileSize > 0) stream.contentLength = body.fileSize;
-  if (hashPattern.test(body.hash)) stream.contentId = body.hash.toLowerCase();
-  return { result: stream };
+  const urls = [...(Array.isArray(body.url) ? body.url : []), ...(Array.isArray(body.backupUrl) ? body.backupUrl : [])]
+    .filter(url => typeof url === 'string' && url.split('?')[0].includes('/full/'));
+  const stream = confirmedStream(assets, body.hash, String(body.extName || '').toLowerCase(), body.fileSize, urls);
+  return stream ? { result: stream } : error('UNAVAILABLE');
 }
 
 export function resumeAuthorizedPlayback(context, state, body, session) {
   if (!session?.userid || !session.token || state.sessionTag !== sessionTag(session)) return error('AUTH_EXPIRED');
   const failure = apiError(body);
   if (failure) return failure;
-  if (state.stage === 'playback-tracker') return authorizedStream(body, state.quality);
+  if (state.stage === 'playback-tracker') return authorizedStream(body, state.assets);
   const grant = body.data?.auth;
   if (!authGrant(grant)) return error('UNAVAILABLE');
   const authSession = { ...session, mid: state.mid };

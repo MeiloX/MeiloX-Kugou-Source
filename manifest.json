@@ -3,16 +3,17 @@
   "providerId": "kugou",
   "name": "酷狗概念版",
   "author": "MeiloX contributors",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "apiVersion": 2,
   "entry": "index.js",
-  "description": "搜索酷狗歌曲，查看歌词和歌单，使用本人酷狗概念版账号的播放权益。",
+  "description": "浏览酷狗推荐、艺人、专辑和歌单，按本人酷狗概念版账号的权益播放。",
   "capabilities": [
     "catalog.search", "catalog.track", "lyrics.get",
     "playback.qualities", "playback.resolve", "account.get", "feature.invoke",
+    "feed.home", "feed.discover", "artist.get", "artist.tracks", "artist.albums", "album.get", "album.tracks",
     "playlist.get", "playlist.tracks", "library.createdPlaylists", "library.savedPlaylists", "library.likedTracks"
   ],
-  "searchTypes": ["track"],
+  "searchTypes": ["track", "artist", "album", "playlist"],
   "permissions": {
     "network": ["*.kugou.com", "*.kgimg.com"],
     "storage": true,
@@ -26,6 +27,7 @@
   "sessionKeys": ["session", "configTag", "cookie"],
   "concurrentReadOperations": [
     "catalog.search", "catalog.track", "lyrics.get", "playback.qualities", "playback.resolve",
+    "feed.home", "feed.discover", "artist.get", "artist.tracks", "artist.albums", "album.get", "album.tracks",
     "playlist.get", "playlist.tracks", "library.createdPlaylists", "library.savedPlaylists", "library.likedTracks"
   ],
   "concurrentReadFeatures": { "login": ["sessionState"] }

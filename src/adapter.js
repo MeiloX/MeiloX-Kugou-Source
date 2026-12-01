@@ -1,17 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import { beginKugouAuth, kugouAccount, resumeKugouAuth } from './auth.js';
 import { searchRequest, searchResult, trackRequest, trackResult, playbackRequest, playbackResult,
-  beginAuthorizedPlayback, resumeAuthorizedPlayback } from './kugou-api.js';
+  levels, assetRequest, recordingAssets, beginAuthorizedPlayback, resumeAuthorizedPlayback } from './kugou-api.js';
+import { entityOperations, entitySearch, onEntityResponse } from './entities.js';
+import { feedOperations, onFeedResponse } from './feeds.js';
 import { libraryOperations, onLibraryResponse } from './library.js';
 import { lyricsRequest, lyricsResponse } from './lyrics.js';
 import { decodeTrackId, toHostTrack } from './tracks.js';
 
-const wireQuality = new Map([['standard', '128'], ['exhigh', '320'], ['lossless', 'flac']]);
-const hostQuality = new Map(Array.from(wireQuality, ([host, wire]) => [wire, host]));
+const wireQuality = new Map(Object.entries(levels).map(([wire, host]) => [host, wire]));
 const invalid = () => ({ error: 'INVALID_RESPONSE' });
 
 function search(params, context) {
-  if (params.type && params.type !== 'track') return { error: 'UNSUPPORTED' };
+  if (params.type && params.type !== 'track') return entitySearch(params, context);
   if (typeof params.query !== 'string') return invalid();
   const query = params.query.trim();
   if (!query) return { items: [], hasMore: false };
@@ -50,10 +51,9 @@ function trackOperation(operation, params, context) {
   if (operation === 'playback.resolve') {
     const quality = wireQuality.get(params.quality || 'standard');
     if (!quality) return { error: 'UNAVAILABLE' };
-    const session = kugouAccount(context);
-    if (session) return beginAuthorizedPlayback(context, ref, quality, session);
-    return { request: playbackRequest(context, ref, quality), state: { quality } };
+    return { request: assetRequest(context, ref), state: { stage: 'assets', ref, quality } };
   }
+  if (operation === 'playback.qualities') return { request: assetRequest(context, ref), state: { ref } };
   return { request: trackRequest(context, ref), state: { ref } };
 }
 
@@ -61,6 +61,8 @@ function onResponse(operation, response, state, context) {
   if (operation === 'account.get' || operation === 'feature.invoke') {
     return resumeKugouAuth(operation, response, state, context) || invalid();
   }
+  if (state?.entity) return onEntityResponse(operation, response, state, context);
+  if (Object.hasOwn(feedOperations, operation)) return onFeedResponse(operation, response, state, context);
   if (Object.hasOwn(libraryOperations, operation)) return onLibraryResponse(operation, response, state, context);
   if (response.error) return { error: response.error === 'RESPONSE_TOO_LARGE' ? 'INVALID_RESPONSE' : response.error };
   if (response.status === 401) return { error: 'AUTH_EXPIRED' };
@@ -73,21 +75,31 @@ function onResponse(operation, response, state, context) {
   switch (operation) {
     case 'catalog.search':
       return searchPage(data, state);
-    case 'catalog.track':
-    case 'playback.qualities': {
+    case 'catalog.track': {
       const track = trackResult(data, state.ref);
-      if (track.error) return operation === 'catalog.track' && track.error === 'NOT_FOUND' ? null : track;
-      if (operation === 'playback.qualities') return track.qualities.map(quality => hostQuality.get(quality)).filter(Boolean);
-      return toHostTrack(track);
+      return track.error === 'NOT_FOUND' ? null : track.error ? track : toHostTrack(track);
     }
-    case 'playback.resolve':
-      return state.stage ? resumeAuthorizedPlayback(context, state, data, kugouAccount(context)) : playbackResult(data, state.quality);
+    case 'playback.qualities': {
+      const assets = recordingAssets(data, state.ref);
+      return assets.error ? assets : [...new Set(assets.map(asset => levels[asset.quality]))];
+    }
+    case 'playback.resolve': {
+      if (state.stage === 'guest') return playbackResult(data, state);
+      if (state.stage !== 'assets') return resumeAuthorizedPlayback(context, state, data, kugouAccount(context));
+      const { ref, quality } = state;
+      const assets = recordingAssets(data, ref);
+      if (assets.error) return assets;
+      if (!assets.some(asset => asset.quality === quality)) return { error: 'UNAVAILABLE' };
+      const session = kugouAccount(context);
+      if (session) return beginAuthorizedPlayback(context, ref, quality, session, assets);
+      return { request: playbackRequest(context, ref, quality), state: { ref, quality, assets, stage: 'guest' } };
+    }
     case 'lyrics.get': return lyricsResponse(data, state, context);
     default: return { error: 'UNSUPPORTED' };
   }
 }
 
-const operations = { ...libraryOperations, 'catalog.search': search, onResponse };
+const operations = { ...entityOperations, ...feedOperations, ...libraryOperations, 'catalog.search': search, onResponse };
 for (const name of ['catalog.track', 'playback.resolve', 'playback.qualities', 'lyrics.get']) {
   operations[name] = (params, context) => trackOperation(name, params, context);
 }

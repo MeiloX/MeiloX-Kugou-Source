@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import { kugouAccount } from './auth.js';
-import { signedRequest } from './kugou-api.js';
-import { catalogText, toHostTrack } from './tracks.js';
+import { recordingRequest, signedRequest, trackResult } from './kugou-api.js';
+import { artwork, catalogText, positiveId, toHostTrack } from './tracks.js';
 
 const gateway = 'https://gateway.kugou.com';
 const cloudRouter = 'cloudlist.service.kugou.com';
@@ -14,12 +14,6 @@ function integer(value) {
   if (value == null || value === '') return null;
   const number = Number(value);
   return Number.isSafeInteger(number) && number >= 0 ? number : null;
-}
-
-function artwork(raw) {
-  if (typeof raw !== 'string') return undefined;
-  const url = raw.replace(/^http:/, 'https:').replace(/\{size\}/g, '400');
-  return /^https:\/\/(?:[a-z0-9-]+\.)+(?:kugou\.com|kgimg\.com)\//i.test(url) ? url : undefined;
 }
 
 function playlistId(row, session) {
@@ -41,17 +35,59 @@ function playlist(row, id) {
 }
 
 function song(row) {
-  if (!row) return null;
-  const name = String(row.name || row.filename || '').replace(/\.(mp3|flac|ogg|m4a|wav|ape|aac)$/i, '');
+  if (!row || typeof row !== 'object') return null;
+  const name = catalogText(row.name || row.filename, 2000).replace(/\.(mp3|flac|ogg|m4a|wav|ape|aac)$/i, '');
   const split = name.indexOf(' - ');
-  const artists = Array.isArray(row.singerinfo) ? row.singerinfo.map(s => s?.name).filter(Boolean) : [];
-  if (!artists.length && split > 0) artists.push(name.slice(0, split));
-  return toHostTrack({
-    ref: { hash: row.hash, albumId: row.album_id || row.albuminfo?.id, albumAudioId: row.mixsongid || row.add_mixsongid || row.album_audio_id },
-    title: row.songname || (split >= 0 ? name.slice(split + 3) : name),
-    artists, album: row.albuminfo?.name || row.album_name, artworkUrl: artwork(row.cover || row.trans_param?.union_cover),
+  const authors = row.singerinfo ?? row.authors;
+  const artists = [];
+  for (const value of Array.isArray(authors) ? authors : []) {
+    const author = value?.base || value;
+    const name = catalogText(author?.name || author?.author_name);
+    if (name) artists.push({ name, artistId: positiveId(author.id) || positiveId(author.author_id) });
+    if (artists.length === 50) break;
+  }
+  if (!artists.length) {
+    const artistName = catalogText(row.singername || row.author_name || (split > 0 ? name.slice(0, split) : ''));
+    if (artistName) artists.push({ name: artistName, artistId: positiveId(row.singerid) || positiveId(row.author_id) });
+  }
+  const release = row.albuminfo || row.album_info;
+  const albumId = positiveId(row.album_id) || positiveId(release?.id) || positiveId(release?.album_id);
+  const hash = typeof row.hash === 'string' && /^[0-9a-f]{32}$/i.test(row.hash) ? row.hash.toLowerCase() : '';
+  return {
+    ref: { hash, albumId, albumAudioId: positiveId(row.mixsongid) || positiveId(row.add_mixsongid) || positiveId(row.album_audio_id) },
+    title: catalogText(row.songname || (split >= 0 ? name.slice(split + 3) : name)),
+    artists, album: { albumId, title: catalogText(release?.name || release?.album_name || row.album_name) },
+    artworkUrl: artwork(row.cover || row.trans_param?.union_cover),
     durationMs: integer(row.timelen) ?? integer(row.timelength) ?? (integer(row.duration) || 0) * 1000,
-  });
+  };
+}
+
+function needsRecording(song) {
+  return song.ref.albumAudioId && (!song.ref.hash || !song.title || !song.album.albumId || !song.album.title ||
+    !song.artists.length || song.artists.some(credit => !credit.artistId));
+}
+
+function enrichSong(song, item) {
+  if (!item || !needsRecording(song)) return song;
+  const audio = item.audio_info;
+  const baseHash = typeof audio?.hash === 'string' ? audio.hash.toLowerCase() : '';
+  if (!/^[0-9a-f]{32}$/.test(baseHash)) return song;
+  // Cloud entries may store the hash of an alternate encoding. Bind those
+  // to the standard hash only when the recording explicitly lists that file.
+  if (song.ref.hash && ![baseHash, audio.hash_320, audio.hash_flac, audio.hash_high, audio.hash_super]
+    .some(hash => typeof hash === 'string' && hash.toLowerCase() === song.ref.hash)) return song;
+  const albumId = positiveId(item.base?.album_id);
+  if (song.ref.albumId && albumId && song.ref.albumId !== albumId) return song;
+  const ref = { ...song.ref, hash: baseHash, albumId: song.ref.albumId || albumId };
+  const detail = trackResult({ status: 1, error_code: 0, data: [item] }, ref);
+  if (detail.error) return song;
+  return {
+    ref, title: detail.title || song.title,
+    artists: detail.artists.length && (!song.artists.length || detail.artists.some(credit => credit.artistId))
+      ? detail.artists : song.artists,
+    album: { albumId: ref.albumId, title: detail.album?.title || song.album.title },
+    artworkUrl: detail.artworkUrl || song.artworkUrl, durationMs: detail.durationMs || song.durationMs,
+  };
 }
 
 function libraryIndex(context, state) {
@@ -96,7 +132,7 @@ function tracks(context, state) {
 
 function start(operation, params, context) {
   const resume = params.$continuation?.state;
-  if (resume) return resume.stage === 'libraryTracks' ? tracks(context, resume) : libraryIndex(context, resume);
+  if (resume) return resumeLibrary(context, resume);
   const offset = integer(params.cursor) ?? integer(params.offset) ?? 0;
   const limit = Math.max(1, Math.min(100, integer(params.limit) ?? 30));
   const state = { operation, offset, limit, index: operation === liked ? 0 : offset, id: params.playlistId || '' };
@@ -122,7 +158,18 @@ function continueAt(context, state) {
     return { hostEffect: { type: 'source.continue', parameters: {} }, continuation: { ...state, hops: 1 } };
   }
   const next = { ...state, hops: (state.hops || 1) + 1 };
-  return next.stage === 'libraryTracks' ? tracks(context, next) : libraryIndex(context, next);
+  return resumeLibrary(context, next);
+}
+
+function resumeLibrary(context, state) {
+  const local = localPattern.exec(state.id);
+  if (local && kugouAccount(context)?.userid !== local[1]) return { error: 'AUTH_REQUIRED' };
+  if (state.stage === 'libraryTracks') return tracks(context, state);
+  if (state.stage === 'libraryRecordings') {
+    const ids = [...new Set(state.page.songs.filter(needsRecording).map(song => song.ref.albumAudioId))];
+    return { request: recordingRequest(context, ids), state };
+  }
+  return libraryIndex(context, state);
 }
 
 function projectIndex(data, state, context) {
@@ -168,18 +215,42 @@ function projectTracks(data, state, context) {
   }
   const rows = data.songs ?? data.info ?? data.list;
   if (!Array.isArray(rows)) return { error: 'INVALID_RESPONSE' };
-  const items = rows.slice(state.skip).map(song).filter(Boolean);
+  const songs = rows.slice(state.skip).map(song).filter(Boolean);
   const next = state.offset - state.skip + rows.length;
   const count = integer(data.count);
   const more = next > state.offset && (count === null ? rows.length === state.size : next < count);
-  if (!items.length && more) return continueAt(context, { ...state, offset: next });
+  const page = { songs, next, more };
+  if (songs.some(needsRecording)) return continueAt(context, { ...state, stage: 'libraryRecordings', page });
+  return finishTracks(context, state, page);
+}
+
+function finishTracks(context, state, page, recordings = []) {
+  const details = new Map(recordings.map(item => [positiveId(item?.base?.album_audio_id), item]));
+  const items = page.songs.map(song => toHostTrack(enrichSong(song, details.get(song.ref.albumAudioId)))).filter(Boolean);
+  if (!items.length && page.more) {
+    const { page: completed, ...next } = state;
+    return continueAt(context, { ...next, stage: 'libraryTracks', offset: page.next });
+  }
   return {
     items: state.operation === liked ? items.map(track => ({ type: 'track', track })) : items,
-    hasMore: more, nextCursor: more ? String(next) : null,
+    hasMore: page.more, nextCursor: page.more ? String(page.next) : null,
   };
 }
 
 export function onLibraryResponse(operation, response, state, context) {
+  if (state.operation !== operation) return { error: 'INVALID_RESPONSE' };
+  const local = localPattern.exec(state.id);
+  if (local && kugouAccount(context)?.userid !== local[1]) return { error: 'AUTH_REQUIRED' };
+  if (state.stage === 'libraryRecordings') {
+    // Metadata enrichment is optional. Deleted recordings and a temporary
+    // catalog failure must not hide the other songs already read from a list.
+    let body;
+    if (response.status === 200) {
+      try { body = JSON.parse(response.body); } catch { /* Use the playlist metadata. */ }
+    }
+    const recordings = Number(body?.status) === 1 && Array.isArray(body.data) ? body.data : [];
+    return finishTracks(context, state, state.page, recordings);
+  }
   if (response.status === 0) return { error: response.error === 'TIMEOUT' ? 'TIMEOUT' : response.error === 'RESPONSE_TOO_LARGE' ? 'INVALID_RESPONSE' : 'NETWORK' };
   if (response.status === 401) return { error: kugouAccount(context) ? 'AUTH_EXPIRED' : 'AUTH_REQUIRED' };
   if (response.status === 403) return { error: 'PERMISSION_DENIED' };
@@ -193,6 +264,6 @@ export function onLibraryResponse(operation, response, state, context) {
     if (Number(body.error_code) === 20010 && body.errmsg === 'get other list file fail') return { error: 'NOT_FOUND' };
     return { error: 'UNAVAILABLE' };
   }
-  if (!body.data || typeof body.data !== 'object' || state.operation !== operation) return { error: 'INVALID_RESPONSE' };
+  if (!body.data || typeof body.data !== 'object') return { error: 'INVALID_RESPONSE' };
   return state.stage === 'libraryIndex' ? projectIndex(body.data, state, context) : projectTracks(body.data, state, context);
 }

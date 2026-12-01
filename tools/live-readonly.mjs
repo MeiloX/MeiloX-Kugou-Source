@@ -15,7 +15,13 @@ async function run(operation, params) {
     const target = new URL(url);
     assert.ok(['gateway.kugou.com', 'lyrics.kugou.com'].includes(target.hostname));
     assert.equal(target.protocol, 'https:');
-    assert.equal(target.searchParams.has('token'), false);
+    assert.ok([...target.searchParams].every(([key, value]) => !/^(?:token|vip_?token)$/i.test(key) || value === ''),
+      'Public requests must not carry an account token');
+    assert.ok(!Object.keys(headers || {}).some(key => /^(cookie|authorization)$/i.test(key)));
+    if (body) JSON.parse(body, (key, value) => {
+      if (/^(?:token|vip_?token)$/i.test(key)) assert.ok(value === '', 'Expected an empty guest token');
+      return value;
+    });
     const response = await fetch(url, { method, headers, body, redirect: 'error', signal: AbortSignal.timeout(12000) });
     assert.ok(response.ok, operation + ' returned HTTP ' + response.status);
     const buffer = await response.arrayBuffer();
@@ -23,6 +29,54 @@ async function run(operation, params) {
     value = plugin.onResponse(operation, { status: response.status, headers: {}, setCookies: [], body: Buffer.from(buffer).toString() }, value.state, context);
   }
   return value;
+}
+
+async function openItem(item) {
+  const key = item.type + 'Id';
+  const id = item[item.type][key];
+  const op = item.type === 'track' ? 'catalog.track' : item.type + '.get';
+  assert.equal((await run(op, { [key]: id }))?.[key], id, op);
+}
+
+async function audioHeader(trackId, quality) {
+  const audio = await run('playback.resolve', { trackId, quality });
+  assert.equal(audio.quality, quality);
+  assert.match(audio.uri, /^https:\/\/webfs(?:\.[a-z0-9-]+)?\.kugou\.com\//i);
+  const response = await fetch(audio.uri, {
+    headers: { Range: 'bytes=0-1023' }, redirect: 'error', signal: AbortSignal.timeout(12000),
+  });
+  assert.equal(response.status, 206);
+  const contentType = response.headers.get('content-type') || '';
+  assert.ok(/^audio\//i.test(contentType) || (audio.mimeType === 'audio/flac' && contentType === 'application/octet-stream'));
+  assert.equal(response.headers.get('content-range'), 'bytes 0-1023/' + audio.contentLength);
+  const head = Buffer.from(await response.arrayBuffer());
+  assert.equal(head.length, 1024);
+  if (audio.mimeType === 'audio/mpeg') {
+    assert.ok(head.toString('ascii', 0, 3) === 'ID3' || (head[0] === 0xff && (head[1] & 0xe0) === 0xe0));
+  } else if (audio.mimeType === 'audio/flac') {
+    assert.equal(head.toString('ascii', 0, 4), 'fLaC');
+    assert.equal(head[4] & 0x7f, 0, 'Expected FLAC STREAMINFO');
+    assert.equal(head.readUIntBE(5, 3), 34);
+  } else assert.fail('Unexpected format for this recording: ' + audio.mimeType);
+  return { head, audio };
+}
+
+const home = await run('feed.home', { limit: 6 });
+for (const type of ['track', 'playlist']) {
+  const item = home.sections.flatMap(s => s.items).find(it => it.type === type);
+  assert.ok(item, 'Missing home feed ' + type);
+  await openItem(item);
+}
+const discovery = await run('feed.discover', { limit: 6 });
+assert.ok(discovery.categories?.length >= 4);
+for (const category of discovery.categories) {
+  const result = await run('feed.discover', { categoryId: category.id, limit: 6 });
+  assert.ok(result.sections?.[0]?.items?.length, category.id);
+  await openItem(result.sections[0].items[0]);
+  if (result.hasMore) {
+    const next = await run('feed.discover', { categoryId: category.id, cursor: result.nextCursor, limit: 6 });
+    assert.ok(next.sections?.length && next.nextCursor !== result.nextCursor);
+  }
 }
 
 const page = await run('catalog.search', { query: '生日快乐', type: 'track', offset: 0, limit: 30 });
@@ -34,13 +88,38 @@ const track = await run('catalog.track', { trackId: id });
 assert.equal(track.trackId, id);
 assert.ok(track.durationMs > 0);
 const qualities = await run('playback.qualities', { trackId: id });
-assert.ok(qualities.includes('standard'));
-const audio = await run('playback.resolve', { trackId: id, quality: 'standard' });
-assert.equal(audio.quality, 'standard');
-const media = await fetch(audio.uri, { headers: { Range: 'bytes=0-1023' }, redirect: 'error', signal: AbortSignal.timeout(12000) });
-assert.equal(media.status, 206);
-assert.match(media.headers.get('content-type') || '', /^audio\//i);
-assert.equal((await media.arrayBuffer()).byteLength, 1024);
+assert.deepEqual(Array.from(qualities), ['standard']);
+assert.equal((await run('playback.resolve', { trackId: id, quality: 'exhigh' })).error, 'UNAVAILABLE');
+await audioHeader(id, 'standard');
+
+const songPage = await run('catalog.search', { query: '李白', type: 'track', limit: 30 });
+const song = songPage.items.map(item => item.track).find(item => item.title === '李白' && item.album?.albumId === '968143');
+assert.ok(song?.artists.some(artist => artist.artistId === '93475'));
+const artistId = '93475', albumId = song.album.albumId;
+assert.equal((await run('artist.get', { artistId })).name, '李荣浩');
+assert.equal((await run('album.get', { albumId })).title, '模特');
+for (const [op, params] of [['artist.tracks', { artistId }], ['album.tracks', { albumId }]]) {
+  const songs = await run(op, { ...params, limit: 30 });
+  assert.ok(songs.items?.some(item => item.trackId === song.trackId), op + ' lost the original recording');
+}
+
+const anthem = 'e66c7b83424d799bab8df2941a53cf0e:2065738:104978588';
+const tiers = ['standard', 'exhigh', 'lossless', 'hires'];
+assert.deepEqual(Array.from(await run('playback.qualities', { trackId: anthem })), tiers);
+const hashes = new Set();
+for (const tier of tiers) {
+  const { audio, head } = await audioHeader(anthem, tier);
+  assert.equal(audio.mimeType, ['lossless', 'hires'].includes(tier) ? 'audio/flac' : 'audio/mpeg');
+  assert.match(audio.contentId, /^[0-9a-f]{32}$/);
+  hashes.add(audio.contentId);
+  if (tier === 'hires') {
+    const sampleRate = head.readUIntBE(18, 3) >>> 4;
+    const bitsPerSample = (((head[20] & 1) << 4) | (head[21] >>> 4)) + 1;
+    assert.ok(sampleRate > 48000 || bitsPerSample > 16, 'Expected a high-resolution FLAC stream');
+    console.log(`Hi-Res FLAC: ${sampleRate} Hz, ${bitsPerSample} bits per sample.`);
+  }
+}
+assert.equal(hashes.size, tiers.length);
 
 const lyrics = await run('lyrics.get', { trackId: '8e10d8825dde03bcabbde13e5a4150d2:67026620:477417208' });
 assert.match(lyrics.text, /\[\d+:\d+/);
@@ -49,4 +128,4 @@ const playlist = await run('playlist.get', { playlistId });
 assert.equal(playlist.playlistId, playlistId);
 const tracks = await run('playlist.tracks', { playlistId, limit: 3, offset: 0 });
 assert.ok(tracks.items?.length > 0);
-console.log('Public search, catalog, audio bytes, timed lyrics and playlist checks passed.');
+console.log('Public feeds, catalog navigation, playback tiers, timed lyrics and playlists passed.');

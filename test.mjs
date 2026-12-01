@@ -56,13 +56,9 @@ test('search and detail preserve the same release and advance past missing files
 
   const item = { __status: 1, base: { album_audio_id: '180308451', songname: '测试', author_name: '演唱者' },
     audio_info: { hash, timelength: 123000, hash_flac: 'a'.repeat(32) } };
-  for (const name of ['catalog.track', 'playback.qualities']) {
-    const request = invoke(name, { trackId: id });
-    assert.equal(JSON.parse(request.request.body).data[0].entity_id, '180308451');
-    const result = reply(name, request, ok([item]));
-    if (name === 'catalog.track') assert.equal(result.trackId, id);
-    else assert.deepEqual(result, ['standard', 'lossless']);
-  }
+  const detail = invoke('catalog.track', { trackId: id });
+  assert.equal(JSON.parse(detail.request.body).data[0].entity_id, '180308451');
+  assert.equal(reply('catalog.track', detail, ok([item])).trackId, id);
   assert.equal(invoke('catalog.track', { trackId: 'unknown' }).error, 'NOT_FOUND');
 });
 
@@ -114,26 +110,49 @@ test('web login verifies the same identity, saves its device session and preserv
   assert.deepEqual(invoke('account.get', {}, conflicting), { result: null });
 });
 
-test('guest playback accepts only the authorized full resource of the requested quality', () => {
+const highHash = 'a'.repeat(32);
+const losslessHash = 'b'.repeat(32);
+const oggHash = 'c'.repeat(32);
+const asset = (quality, hash, extname, filesize) => ({
+  type: 'audio', album_audio_id: 180308451, quality, hash, status: 1, info: { extname, filesize },
+});
+const standard = asset('128', hash, 'mp3', 12000);
+const hq = { ...asset('320', highHash, 'mp3', 33000), trans_param: { ogg_320_hash: oggHash, ogg_320_filesize: 31000 } };
+const catalog = ok([{ ...standard, relate_goods: [hq, asset('flac', losslessHash, 'flac', 70000),
+  asset('high', losslessHash, 'flac', 70000), asset('high', 'd'.repeat(32), 'mp3', 5000)] }]);
+
+test('quality candidates match distinct files for this recording and reject incompatible containers', () => {
+  const name = 'playback.qualities';
+  const first = invoke(name, { trackId: id });
+  assert.deepEqual(reply(name, first, catalog), ['standard', 'exhigh', 'lossless']);
+  assert.deepEqual(reply(name, first, ok([standard])), ['standard']);
+  assert.equal(reply(name, first, ok([{ ...standard, album_audio_id: 2 }])).error, 'NOT_FOUND');
+  const resolve = invoke('playback.resolve', { trackId: id, quality: 'lossless' });
+  assert.equal(reply('playback.resolve', resolve, ok([standard])).error, 'UNAVAILABLE');
+});
+
+test('guest playback reports the matched full recording and refuses previews and unrelated files', () => {
   const name = 'playback.resolve';
-  const first = invoke(name, { trackId: id, quality: 'standard' });
+  const first = reply(name, invoke(name, { trackId: id, quality: 'lossless' }), catalog);
   assert.equal(JSON.parse(first.request.body).tracker_param.is_free_part, 0);
   const url = 'https://webfs.tx.kugou.com/test.mp3';
-  const info = { tracker_status: 1, tracker_type: 'full', extname: 'mp3', tracker_url: [url] };
-  const item = { quality: '128', status: 1, hash, info };
+  const info = { ...standard.info, tracker_status: 1, tracker_type: 'full', tracker_url: [url] };
+  const item = { ...standard, info };
   const result = reply(name, first, ok([item]));
   assert.equal(result.uri, url);
+  assert.equal(result.quality, 'standard');
   assert.equal(result.cachePolicy, 'NO_STORE');
-  for (const changed of [{ status: 0 }, { quality: '320' },
+  for (const changed of [{ status: 0 }, { quality: 'flac' }, { hash: '1'.repeat(32) }, { album_audio_id: 2 },
     { info: { ...info, tracker_type: 'preview' } }, { info: { ...info, tracker_url: [], en_tracker_url: [url] } },
     { info: { ...info, tracker_url: ['https://webfs.kugou.com.example.org/test.mp3'] } }]) {
     assert.equal(reply(name, first, ok([{ ...item, ...changed }])).error, 'UNAVAILABLE');
   }
 });
 
-test('signed-in playback requires account and track grants before accepting the tracker result', () => {
+test('account playback verifies grants and labels the actual asset when the tracker silently downgrades', () => {
   const name = 'playback.resolve';
-  const first = invoke(name, { trackId: id, quality: 'exhigh' }, configured);
+  const request = invoke(name, { trackId: id, quality: 'exhigh' }, configured);
+  const first = reply(name, request, catalog, configured);
   assert.equal(new URL(first.request.url).pathname, '/v1/user_verify');
   assert.equal(reply(name, first, { status: 0, error_code: 35005 }, configured).error, 'AUTH_EXPIRED');
   assert.equal(reply(name, first, ok({}), configured).error, 'UNAVAILABLE');
@@ -144,10 +163,14 @@ test('signed-in playback requires account and track grants before accepting the 
   assert.equal(new URL(third.request.url).searchParams.get('auth'), 'track-grant');
   assert.equal(new URL(third.request.url).searchParams.get('quality'), '320');
   const url = 'https://webfs.kugou.com/v3/' + hash + '/yp/full/ap3116_qu320_test.mp3';
-  const response = { status: 1, priv_status: 1, url: [url], extName: 'mp3', fileSize: 12345, hash };
-  assert.equal(reply(name, third, response, configured).result.quality, 'exhigh');
-  assert.equal(reply(name, third, { ...response, url: [url.replace('/full/', '/trial/')] }, configured).error, 'UNAVAILABLE');
-  assert.equal(reply(name, third, { ...response, priv_status: 0 }, configured).error, 'UNAVAILABLE');
+  const response = { status: 1, priv_status: 1, url: [url], extName: 'mp3', fileSize: 12000, hash };
+  assert.equal(reply(name, third, response, configured).result.quality, 'standard');
+  assert.equal(reply(name, third, { ...response, hash: highHash, fileSize: 33000 }, configured).result.quality, 'exhigh');
+  const ogg = { ...response, extName: 'ogg', hash: oggHash, fileSize: 31000, url: [url.replace('.mp3', '.ogg')] };
+  assert.equal(reply(name, third, ogg, configured).result.quality, 'exhigh');
+  for (const change of [{ fileSize: 77 }, { hash: losslessHash }, { url: [url.replace('/full/', '/trial/')] }, { priv_status: 0 }]) {
+    assert.equal(reply(name, third, { ...response, ...change }, configured).error, 'UNAVAILABLE');
+  }
   assert.equal(reply(name, third, response, context).error, 'AUTH_EXPIRED');
 });
 
@@ -171,5 +194,37 @@ test('cloud playlists are owner-scoped, with separate public and private track r
   const index = invoke(liked, { limit: 1 }, configured);
   const list = reply(liked, index, ok({ userid: 42, info: [{ type: 0, listid: 3, is_def: 2 }] }), configured);
   const data = ok({ count: 2, info: [{ hash, album_audio_id: 180308451, filename: 'Artist - Song.mp3' }] });
-  assert.equal(reply(liked, list, data, configured).items[0].track.trackId, id);
+  const metadata = reply(liked, list, data, configured);
+  assert.deepEqual(JSON.parse(metadata.request.body).data, [{ entity_id: '180308451' }]);
+  const hydrated = reply(liked, metadata, ok([{ __status: 1, base: { album_audio_id: 180308451,
+    songname: 'Song', album_id: 123, album_name: 'Release' }, audio_info: { hash },
+    authors: [{ base: { author_id: 456, author_name: 'Artist' } }] }]), configured);
+  assert.equal(hydrated.items[0].track.trackId, hash + ':123:180308451');
+  assert.deepEqual(hydrated.items[0].track.artists, [{ name: 'Artist', artistId: '456' }]);
+  assert.deepEqual(hydrated.items[0].track.album, { title: 'Release', albumId: '123' });
+  assert.equal(reply(liked, metadata, ok([]), configured).items[0].track.trackId, id);
+});
+
+test('home retains its public sections when a personal recommendation is empty', () => {
+  const home = 'feed.home';
+  const first = invoke(home, { limit: 2 }, configured);
+  const lists = reply(home, first, ok({ song_list: [] }), configured);
+  const songs = reply(home, lists, ok({ special_list: [{ global_collection_id: 'collection_1', specialname: 'Playlist' }] }), configured);
+  const row = { ori_audio_name: 'Song', album_audio_id: 180308451, hash: highHash,
+    audio_info: { hash }, authors: [{ author_name: 'Artist', author_id: 456 }] };
+  const page = reply(home, songs, ok([row]), configured);
+  assert.equal(page.sections[0].items[0].playlist.playlistId, 'collection_1');
+  assert.equal(page.sections[1].items[0].track.trackId, id);
+  assert.equal(page.sections[1].items[0].track.artists[0].artistId, '456');
+  assert.equal(invoke('feed.discover', { categoryId: 'songs', cursor: 'playlists/4/2' }).error, 'INVALID_RESPONSE');
+});
+
+test('album details combine the release count with its own metadata', () => {
+  const name = 'album.get';
+  const first = invoke(name, { albumId: '968143' });
+  const second = reply(name, first, ok({ total: 10 }));
+  const metadata = { album_id: 968143, album_name: '模特', authors: [{ author_name: '李荣浩', author_id: 93475 }] };
+  const album = reply(name, second, ok([metadata]));
+  assert.deepEqual([album.title, album.trackCount, album.artists[0].artistId], ['模特', 10, '93475']);
+  assert.equal(reply(name, second, ok([{ ...metadata, album_id: 1 }])).error, 'NOT_FOUND');
 });

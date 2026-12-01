@@ -4,6 +4,17 @@
 const hashPattern = /^[0-9a-f]{32}$/i;
 const numericId = /^[0-9]{1,20}$/;
 
+export function positiveId(value) {
+  if (typeof value === 'number' && !Number.isSafeInteger(value)) return undefined;
+  return /^[1-9]\d{0,19}$/.test(String(value)) ? String(value) : undefined;
+}
+
+export function artwork(value) {
+  if (typeof value !== 'string' || value.length > 8192 ||
+      !/^https?:\/\/(?:[a-z0-9-]+\.)+(?:kugou\.com|kgimg\.com)\/[^\s\\#]+$/i.test(value)) return undefined;
+  return value.replace(/^http:/i, 'https:').replace(/\{size\}/g, '400');
+}
+
 export function encodeTrackId(ref) {
   if (typeof ref?.hash !== 'string' || !hashPattern.test(ref.hash)) return null;
   const album = String(ref.albumId || '0');
