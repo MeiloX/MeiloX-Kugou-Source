@@ -149,24 +149,40 @@ export function assetBatchRequest(context, refs, includeVariants) {
   return signedRequest(context, gateway + '/v2/get_res_privilege/lite', {}, { router: 'media.store.kugou.com', body });
 }
 
+export function recordingTrack(items, ref) {
+  const recordingId = positiveId(ref.albumAudioId);
+  if (!recordingId) return null;
+  const matches = items.filter(it => positiveId(it?.base?.album_audio_id) === recordingId);
+  if (matches.length !== 1 || Number(matches[0].__status) !== 1) return null;
+  const item = matches[0];
+  const base = item.base;
+  const audio = item.audio_info;
+  const baseHash = typeof audio?.hash === 'string' ? audio.hash.toLowerCase() : '';
+  if (!hashPattern.test(baseHash) || /^0+$/.test(baseHash) || !base.songname) return null;
+  // A saved cloud entry may name another encoding explicitly listed for this recording.
+  if (ref.hash && (/^0+$/.test(ref.hash) || ![baseHash, audio.hash_320, audio.hash_flac, audio.hash_high, audio.hash_super]
+    .some(hash => typeof hash === 'string' && hash.toLowerCase() === ref.hash))) return null;
+  const baseAlbum = positiveId(base.album_id);
+  const infoAlbum = positiveId(item.album_info?.album_id);
+  const albumId = baseAlbum || infoAlbum;
+  if (baseAlbum && infoAlbum && baseAlbum !== infoAlbum || positiveId(ref.albumId) && ref.albumId !== albumId) return null;
+  const artists = (Array.isArray(item.authors) ? item.authors : [])
+    .map(it => artist(it?.base?.author_name, it?.base?.author_id)).filter(it => it.name);
+  return {
+    ref: { hash: baseHash, albumId, albumAudioId: recordingId },
+    title: base.songname, artists: artists.length ? artists : artistNames(base.author_name),
+    album: album(base.album_name || item.album_info?.album_name, albumId),
+    durationMs: Math.max(0, Number(audio.timelength) || 0), artworkUrl: trackArtwork(item),
+  };
+}
+
 export function trackResult(body, ref) {
   const failed = apiError(body);
   if (failed) return failed;
   if (!Array.isArray(body.data)) return error('INVALID_RESPONSE');
   if (positiveId(ref.albumAudioId)) {
-    const item = body.data.find(it => String(it?.base?.album_audio_id) === ref.albumAudioId);
-    if (!item || Number(item.__status) !== 1) return error('NOT_FOUND');
-    const base = item.base;
-    const audio = item.audio_info;
-    if (!audio || String(audio.hash).toLowerCase() !== ref.hash || !base.songname) return error('NOT_FOUND');
-    const artists = (Array.isArray(item.authors) ? item.authors : [])
-      .map(it => artist(it?.base?.author_name, it?.base?.author_id)).filter(it => it.name);
-    return {
-      ref, title: base.songname, artists: artists.length ? artists : artistNames(base.author_name),
-      album: album(base.album_name || item.album_info?.album_name, base.album_id),
-      durationMs: Math.max(0, Number(audio.timelength) || 0),
-      artworkUrl: trackArtwork(item),
-    };
+    const detail = recordingTrack(body.data, ref);
+    return detail ? { ...detail, ref } : error('NOT_FOUND');
   }
   const item = body.data.find(it => String(it?.hash).toLowerCase() === ref.hash);
   if (!item) return error('NOT_FOUND');

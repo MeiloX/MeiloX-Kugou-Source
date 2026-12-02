@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import { kugouAccount } from './auth.js';
-import { recordingRequest, signedRequest, trackResult } from './kugou-api.js';
+import { recordingRequest, recordingTrack, signedRequest } from './kugou-api.js';
 import { artwork, trackArtwork, catalogText, positiveId, toHostTrack } from './tracks.js';
 
 const gateway = 'https://gateway.kugou.com';
@@ -70,25 +70,15 @@ function song(row) {
   };
 }
 
-function needsRecording(song) {
-  return song.ref.albumAudioId && (!song.ref.hash || !song.title || !song.artworkUrl || !song.album.albumId || !song.album.title ||
+function needsRecording(song, ownCloud) {
+  return song.ref.albumAudioId && (ownCloud || !song.ref.hash || !song.title || !song.artworkUrl || !song.album.albumId || !song.album.title ||
     !song.artists.length || song.artists.some(credit => !credit.artistId));
 }
 
-function enrichSong(song, item) {
-  if (!item || !needsRecording(song)) return song;
-  const audio = item.audio_info;
-  const baseHash = typeof audio?.hash === 'string' ? audio.hash.toLowerCase() : '';
-  if (!/^[0-9a-f]{32}$/.test(baseHash)) return song;
-  // Cloud entries may store the hash of an alternate encoding. Bind those
-  // to the standard hash only when the recording explicitly lists that file.
-  if (song.ref.hash && ![baseHash, audio.hash_320, audio.hash_flac, audio.hash_high, audio.hash_super]
-    .some(hash => typeof hash === 'string' && hash.toLowerCase() === song.ref.hash)) return song;
-  const albumId = positiveId(item.base?.album_id);
-  if (song.ref.albumId && albumId && song.ref.albumId !== albumId) return song;
-  const ref = { ...song.ref, hash: baseHash, albumId: song.ref.albumId || albumId };
-  const detail = trackResult({ status: 1, error_code: 0, data: [item] }, ref);
-  if (detail.error) return song;
+function enrichSong(song, recordings) {
+  const detail = recordingTrack(recordings, song.ref);
+  if (!detail) return song;
+  const ref = detail.ref;
   return {
     ref, title: detail.title || song.title,
     artists: detail.artists.length && (!song.artists.length || detail.artists.some(credit => credit.artistId))
@@ -181,8 +171,7 @@ function resumeLibrary(context, state) {
   if (local && kugouAccount(context)?.userid !== local[1]) return { error: 'AUTH_REQUIRED' };
   if (state.stage === 'libraryTracks') return tracks(context, state);
   if (state.stage === 'libraryRecordings') {
-    const ids = [...new Set(state.page.songs.filter(needsRecording).map(song => song.ref.albumAudioId))];
-    return { request: recordingRequest(context, ids), state };
+    return { request: recordingRequest(context, state.ids), state };
   }
   return libraryIndex(context, state);
 }
@@ -265,13 +254,14 @@ function projectTracks(data, state, context) {
   const next = state.offset - state.skip + rows.length;
   const more = next > state.offset && (count === null ? rows.length === state.size : next < count);
   const page = { songs, next, more };
-  if (songs.some(needsRecording)) return continueAt(context, { ...state, stage: 'libraryRecordings', page });
+  const ownCloud = localPattern.test(state.id) || ownGlobalId(state.id, kugouAccount(context));
+  const ids = [...new Set(songs.filter(song => needsRecording(song, ownCloud)).map(song => song.ref.albumAudioId))];
+  if (ids.length) return continueAt(context, { ...state, stage: 'libraryRecordings', page, ids });
   return finishTracks(context, state, page);
 }
 
 function finishTracks(context, state, page, recordings = []) {
-  const details = new Map(recordings.map(item => [positiveId(item?.base?.album_audio_id), item]));
-  const items = page.songs.map(song => toHostTrack(enrichSong(song, details.get(song.ref.albumAudioId)))).filter(Boolean);
+  const items = page.songs.map(song => toHostTrack(enrichSong(song, recordings))).filter(Boolean);
   if (!items.length && page.more) {
     const { page: completed, ...next } = state;
     return continueAt(context, { ...next, stage: 'libraryTracks', offset: page.next });

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-import { kugouAccount } from './auth.js';
+import { kugouAccount, sessionTag } from './auth.js';
 import { signedRequest, trackRequest, trackResult } from './kugou-api.js';
 import { cloudTrackPage } from './library.js';
 import { cloudTrackEntry, decodeTrackId, positiveId } from './tracks.js';
@@ -26,7 +26,7 @@ function start(operation, params, context) {
   if (operation === 'track.like' && typeof params.liked !== 'boolean') return invalid();
   const ids = batch ? [...new Set(params.trackIds)] : [params.trackId];
   if (!ids.every(id => decodeTrackId(id))) return { error: 'NOT_FOUND' };
-  return dispatch(context, { operation, ids, batch, userid: session.userid, wanted: params.liked,
+  return dispatch(context, { operation, ids, batch, userid: session.userid, tag: sessionTag(context), wanted: params.liked,
     stage: 'index', page: 1, read: 0, found: [], fileids: [], hops: 0 });
 }
 
@@ -35,7 +35,7 @@ export const likeOperations = Object.fromEntries(['track.liked', 'track.like'].m
 
 function dispatch(context, state) {
   const session = kugouAccount(context);
-  if (!session || session.userid !== state.userid) return { error: 'AUTH_EXPIRED' };
+  if (!session || session.userid !== state.userid || sessionTag(context) !== state.tag) return { error: 'AUTH_EXPIRED' };
   if (state.hops >= 4) {
     return { hostEffect: { type: 'source.continue', parameters: {} }, continuation: { ...state, hops: 0 } };
   }
@@ -79,11 +79,39 @@ function matchStrength(ref, row) {
   return album && ref.albumId === album || ref.albumAudioId === '0' && ref.albumId === '0' ? 2 : 1;
 }
 
-function readSongs(data, state, context) {
+function startVerification(context, state, writeVer = state.writeVer) {
+  if (state.rechecked) return { error: 'UNAVAILABLE' };
+  // Ask the Concept reader for the committed list. If it still shows the old
+  // state, reopen the owner's favorites index and read again from page one.
+  return dispatch(context, { operation: state.operation, ids: state.ids, userid: state.userid,
+    tag: state.tag, listid: state.listid, wanted: state.wanted, hops: state.hops, writeVer,
+    stage: state.verify ? 'index' : 'songs', verify: true, rechecked: Boolean(state.verify),
+    liteFiles: true, page: 1, read: 0, found: [], fileids: [] });
+}
+
+function cloudError(code) {
+  if (code == null || code === 0 || code === '0') return null;
+  if ([20017, 20018, 35005].includes(Number(code))) return { error: 'AUTH_EXPIRED' };
+  return { error: Number(code) === 20028 ? 'VERIFICATION_REQUIRED' : 'UNAVAILABLE' };
+}
+
+function revision(value) {
+  const n = Number(value);
+  return value != null && value !== '' && typeof value !== 'boolean' && Number.isSafeInteger(n) && n >= 0 ? n : null;
+}
+
+function readSongs(body, state, context) {
+  const data = body.data;
   const page = cloudTrackPage(data, state.verify ? undefined : state.indexedCount);
-  if (!page) return state.liteFiles ? invalid() : dispatch(context, { ...state, liteFiles: true });
+  if (!page) {
+    if (state.verify && !state.rechecked) return startVerification(context, state);
+    return state.liteFiles ? invalid() : dispatch(context, { ...state, liteFiles: true });
+  }
   if (page.listId && page.listId !== state.listid) return invalid();
   if (page.userid && page.userid !== state.userid) return { error: 'AUTH_EXPIRED' };
+  const version = page.listVer ?? revision(data?.list_ver ?? body.list_ver);
+  if (state.verify && version != null && (state.writeVer != null && version < state.writeVer ||
+      state.pageVer != null && version !== state.pageVer)) return startVerification(context, state);
   const { rows, count: total } = page;
   const found = new Set(state.found);
   const fileids = new Set(state.fileids);
@@ -105,24 +133,25 @@ function readSongs(data, state, context) {
     }
   }
   const read = state.read + rows.length;
-  state = { ...state, found: [...found], fileids: [...fileids], read };
+  state = { ...state, found: [...found], fileids: [...fileids], read, pageVer: state.pageVer ?? version };
   if (found.size === refs.length) {
     if (state.operation === 'track.liked') return statusResult(state);
     if (state.wanted) return true;
-    if (state.verify) return { error: 'UNAVAILABLE' };
+    if (state.verify) return startVerification(context, state);
   }
   const more = total === null ? rows.length === size : read < total;
+  if (state.verify && (total != null && read > total || more && rows.length !== size)) return startVerification(context, state);
   if (more) return rows.length ? dispatch(context, { ...state, page: state.page + 1 }) : invalid();
   if (state.operation === 'track.liked') return statusResult(state);
   const liked = found.size > 0;
   if (liked === state.wanted) return true;
-  if (state.verify) return { error: 'UNAVAILABLE' };
+  if (state.verify) return startVerification(context, state);
   return dispatch(context, { ...state, stage: state.wanted ? 'metadata' : 'write' });
 }
 
 export function onLikeResponse(operation, response, state, context) {
   if (operation !== state.operation) return invalid();
-  if (kugouAccount(context)?.userid !== state.userid) return { error: 'AUTH_EXPIRED' };
+  if (kugouAccount(context)?.userid !== state.userid || sessionTag(context) !== state.tag) return { error: 'AUTH_EXPIRED' };
   if (response.error) return { error: response.error === 'RESPONSE_TOO_LARGE' ? 'INVALID_RESPONSE' : response.error };
   if (response.status === 401) return { error: 'AUTH_EXPIRED' };
   if (response.status === 403) return { error: 'PERMISSION_DENIED' };
@@ -130,8 +159,9 @@ export function onLikeResponse(operation, response, state, context) {
   let body;
   try { body = JSON.parse(response.body); } catch { return invalid(); }
   if (!body || typeof body !== 'object') return invalid();
-  if ([20017, 35005].includes(Number(body.error_code))) return { error: 'AUTH_EXPIRED' };
-  if (Number(body.status) !== 1 || Number(body.error_code ?? 0) !== 0) return { error: 'UNAVAILABLE' };
+  const error = cloudError(body.error_code ?? body.errcode);
+  if (error) return error;
+  if (Number(body.status) !== 1) return { error: 'UNAVAILABLE' };
   const data = body.data;
   if (state.stage === 'metadata') {
     const ref = decodeTrackId(state.ids[0]);
@@ -149,18 +179,30 @@ export function onLikeResponse(operation, response, state, context) {
     if (lists.length) {
       const listid = positiveId(lists[0].listid);
       if (!listid || (positiveId(lists[0].list_create_userid) && String(lists[0].list_create_userid) !== state.userid)) return invalid();
+      if (state.verify && listid !== state.listid) return invalid();
       const indexedCount = [0, '0'].includes(lists[0].count) ? 0 : undefined;
       return dispatch(context, { ...state, listid, indexedCount, stage: 'songs', page: 1 });
     }
     if (data.info.length === size) return dispatch(context, { ...state, page: state.page + 1 });
     if (state.operation === 'track.liked') return statusResult(state);
+    if (state.verify) return { error: 'UNAVAILABLE' };
     return state.wanted ? { error: 'NOT_FOUND' } : true;
   }
   if (data?.listid != null && String(data.listid) !== state.listid) return invalid();
-  if (state.stage === 'songs') return data ? readSongs(data, state, context) : invalid();
+  if (state.stage === 'songs') return readSongs(body, state, context);
   if (state.stage !== 'write') return invalid();
-  // Some cloudlist replies acknowledge the list without a per-file result.
-  // Re-read the authoritative membership before acknowledging the mutation.
-  if (data?.code != null && Number(data.code) !== 0) return { error: 'UNAVAILABLE' };
-  return dispatch(context, { ...state, stage: 'songs', verify: true, page: 1, read: 0, found: [], fileids: [] });
+  const nested = Array.isArray(data) ? data : data?.data ?? data?.info;
+  const records = [data, ...(Array.isArray(nested) ? nested : [nested])];
+  let writeVer = revision(body.list_ver);
+  for (const record of records) {
+    if (!record || typeof record !== 'object') continue;
+    const error = cloudError(record.error_code ?? record.errcode) || cloudError(record.code);
+    if (error) return error;
+    const listid = record.listid ?? record.list_id;
+    if (listid != null && String(listid) !== state.listid) return invalid();
+    if (record.userid != null && String(record.userid) !== state.userid) return { error: 'AUTH_EXPIRED' };
+    const version = revision(record.list_ver);
+    if (version != null) writeVer = Math.max(writeVer ?? 0, version);
+  }
+  return startVerification(context, state, writeVer);
 }

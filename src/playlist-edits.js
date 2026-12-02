@@ -37,11 +37,11 @@ function httpResult(response) {
   if (!(response.status >= 200 && response.status < 300)) return failure('NETWORK');
   let body;
   try { body = JSON.parse(response.body); } catch { return invalid(); }
-  if (!body || body.status == null) return invalid();
-  if (Number(body.status) === 1 && Number(body.error_code ?? body.errcode ?? 0) === 0) return body;
-  const code = Number(body.error_code || body.errcode);
-  if (code === 20017 || code === 35005) return failure('AUTH_EXPIRED');
+  const code = number(body?.error_code ?? body?.errcode);
+  if (code === 20017 || code === 20018 || code === 35005) return failure('AUTH_EXPIRED');
   if (code === 20028) return failure('VERIFICATION_REQUIRED');
+  if (body?.status == null) return invalid();
+  if (Number(body.status) === 1 && Number(body.error_code ?? body.errcode ?? 0) === 0) return body;
   return conflict();
 }
 
@@ -232,7 +232,7 @@ function rowMatches(row, ref) {
 
 function metadataBatch(operation, input, state, context, hops) {
   if (!state.pending.length) {
-    return advance(operation, input, { tag: state.tag, listId: state.listId, stage: 'tracks', page: 1, verifying: true }, context, hops);
+    return verifyAddedTracks(operation, input, state, context, hops);
   }
   const next = state.pending[0];
   const hasRecording = i => positiveId(decodeTrackId(input.trackIds[i]).albumAudioId);
@@ -243,9 +243,19 @@ function metadataBatch(operation, input, state, context, hops) {
     pending: state.pending.slice(count) }, context, hops);
 }
 
+function verifyAddedTracks(operation, input, state, context, hops) {
+  if (state.rechecked) return conflict();
+  // The Concept writer and reader use the owner's numeric list ID. A stale
+  // snapshot may be read once more, without re-entering the mutation stages.
+  return advance(operation, input, { tag: state.tag, listId: state.listId, writeVer: state.writeVer,
+    stage: 'tracks', page: 1, liteFiles: true, verifying: true, rechecked: Boolean(state.verifying) }, context, hops);
+}
+
 function trackPage(operation, input, state, body, context, hops) {
+  const verifyingAdd = state.verifying && operation === 'playlist.addTracks';
   const raw = cloudTrackPage(body.data, state.verifying ? undefined : state.indexedCount);
   if (!raw) {
+    if (verifyingAdd && !state.rechecked) return verifyAddedTracks(operation, input, state, context, hops);
     // The Lite cloud reader also serves this list by its owner-local ID.
     // An ambiguous v3 page cannot establish membership on its own.
     return state.liteFiles ? invalid() : advance(operation, input, { ...state, liteFiles: true }, context, hops);
@@ -255,8 +265,13 @@ function trackPage(operation, input, state, body, context, hops) {
   const { rows } = raw;
   const total = raw.count ?? number(body.total);
   const version = raw.listVer ?? number(body.list_ver);
+  if (verifyingAdd && version !== undefined && state.writeVer !== undefined && version < state.writeVer) {
+    return verifyAddedTracks(operation, input, state, context, hops);
+  }
   const listVer = state.listVer ?? version;
-  if (version !== undefined && version !== listVer) return conflict();
+  if (version !== undefined && version !== listVer) {
+    return verifyingAdd ? verifyAddedTracks(operation, input, state, context, hops) : conflict();
+  }
   const refs = input.trackIds.map(decodeTrackId);
   const reorder = operation === 'playlist.reorderTracks';
   const remove = operation === 'playlist.removeTracks';
@@ -293,7 +308,9 @@ function trackPage(operation, input, state, body, context, hops) {
   }
   const seen = (state.page - 1) * trackPageSize + rows.length;
   const more = total === undefined ? rows.length >= trackPageSize : seen < total;
-  if (more && rows.length !== trackPageSize) return conflict();
+  if (more && rows.length !== trackPageSize) {
+    return verifyingAdd ? verifyAddedTracks(operation, input, state, context, hops) : conflict();
+  }
   if (more) return advance(operation, input, { ...state, page: state.page + 1, listVer, matches, fileIds }, context, hops);
   if (reorder && seen !== refs.length) return conflict();
   if (state.verifying && (reorder || remove)) {
@@ -309,7 +326,7 @@ function trackPage(operation, input, state, body, context, hops) {
   }
   const missing = input.trackIds.map((_, i) => i).filter(i => !(i in matches));
   if (!missing.length) return true;
-  if (state.verifying) return conflict();
+  if (verifyingAdd) return verifyAddedTracks(operation, input, state, context, hops);
   return metadataBatch(operation, input, { tag: state.tag, listId: state.listId, listVer, pending: missing }, context, hops);
 }
 
@@ -374,8 +391,9 @@ export function onPlaylistEditResponse(operation, response, stored, context) {
     case 'add': {
       const receipt = writeReceipt(body.data);
       if (receipt.listId && receipt.listId !== state.listId || receipt.code != null && number(receipt.code) !== 0) return conflict();
-      const listVer = receipt.listVer ?? 0;
-      return metadataBatch(operation, input, { tag: state.tag, listId: state.listId, listVer, pending: state.pending }, context, hops);
+      const receiptVer = receipt.listVer ?? number(body.list_ver);
+      const writeVer = receiptVer === undefined ? state.writeVer : Math.max(state.writeVer ?? 0, receiptVer);
+      return metadataBatch(operation, input, { tag: state.tag, listId: state.listId, writeVer, pending: state.pending }, context, hops);
     }
     case 'remove':
     case 'reorder': {
