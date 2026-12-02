@@ -287,17 +287,31 @@ test('cloud playlists are owner-scoped, with separate public and private track r
   assert.equal(reply(liked, verify, ok([{ ...recording, audio_info: { hash } }]), configured).items[0].track.trackId, savedId);
 });
 
-test('home retains its public sections when a personal recommendation is empty', () => {
+test('home opens daily recommendations and keeps personal songs or public fallbacks alongside playlists', () => {
   const home = 'feed.home';
   const first = invoke(home, { limit: 2 }, configured);
+  assert.equal(new URL(first.request.url).searchParams.get('card_id'), '3001');
+  assert.equal(new URL(invoke(home, { limit: 2 }).request.url).searchParams.get('card_id'), '3101');
   const lists = reply(home, first, ok({ song_list: [] }), configured);
   const songs = reply(home, lists, ok({ special_list: [{ global_collection_id: 'collection_1', specialname: 'Playlist' }] }), configured);
   const row = { ori_audio_name: 'Song', album_audio_id: 180308451, hash: highHash,
     audio_info: { hash }, authors: [{ author_name: 'Artist', author_id: 456 }] };
   const page = reply(home, songs, ok([row]), configured);
-  assert.equal(page.sections[0].items[0].playlist.playlistId, 'collection_1');
-  assert.equal(page.sections[1].items[0].track.trackId, id);
-  assert.equal(page.sections[1].items[0].track.artists[0].artistId, '456');
+  assert.deepEqual(page.sections.map(section => [section.id, section.layout]),
+    [['daily-entry', 'hero'], ['playlist-picks', 'playlists'], ['new-songs', 'tracks']]);
+  const card = page.sections[0].cards[0];
+  assert.equal(card.title, '每日推荐');
+  assert.deepEqual(card.target, { kind: 'route', route: 'everyday', parameters: {} });
+  assert.ok(manifest.featureRoutes.includes(card.target.route));
+  assert.equal(page.sections[1].title, '推荐歌单');
+  assert.equal(page.sections[1].items[0].playlist.playlistId, 'collection_1');
+  assert.equal(page.sections[2].items[0].track.trackId, id);
+  assert.equal(page.sections[2].items[0].track.artists[0].artistId, '456');
+  const personal = reply(home, first, ok({ card_info: { card_title: '私人专属好歌' }, song_list: [row] }), configured);
+  assert.deepEqual(reply(home, personal, ok({ special_list: [] }), configured).sections.map(section => section.id),
+    ['daily-entry', 'concept-songs']);
+  const empty = reply(home, lists, ok({ special_list: [] }), configured);
+  assert.equal(reply(home, empty, ok([]), configured).error, 'UNAVAILABLE');
   assert.equal(invoke('feed.discover', { categoryId: 'songs', cursor: 'playlists/4/2' }).error, 'INVALID_RESPONSE');
 });
 

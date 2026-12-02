@@ -13,6 +13,13 @@ export { categories as feedCategories };
 const regions = { chn: '华语新碟', eur: '欧美新碟', jpn: '日语新碟', kor: '韩语新碟' };
 const error = code => ({ error: code });
 
+// KuGou's everyday_song_recommend supplies this cover for its daily mix.
+export function dailyRecommendationEntry(cover = 'https://imge.kugou.com/commendpic/20241029/20241029174253926715.jpg') {
+  return { id: 'daily-entry', title: '', layout: 'hero', items: [], cards: [
+    { id: 'everyday', title: '每日推荐', artworkUrl: cover, target: { kind: 'route', route: 'everyday', parameters: {} } },
+  ] };
+}
+
 function asTrack(row) {
   if (!row) return null;
   const album = row.album_info || {};
@@ -192,7 +199,7 @@ export function onFeedResponse(operation, response, state, context) {
       'tracks', data?.song_list, asTrack, state.size);
     return request(context, { ...state, kind: 'playlists', tracks });
   }
-  const playlists = state.kind === 'playlists' ? section('playlist-picks', '推荐歌单', 'hero',
+  const playlists = state.kind === 'playlists' ? section('playlist-picks', '推荐歌单', 'playlists',
     body.data?.special_list, asPlaylist, state.size) : state.playlists;
   if (!state.tracks && state.kind === 'playlists') {
     // A fresh account may have no personal feed. Use the public new-song chart.
@@ -200,5 +207,5 @@ export function onFeedResponse(operation, response, state, context) {
   }
   const tracks = state.tracks || section('new-songs', '新歌速递', 'tracks', body.data, asTrack, state.size);
   const sections = [playlists, tracks].filter(Boolean);
-  return sections.length ? { sections, hasMore: false } : body.error ? body : error('UNAVAILABLE');
+  return sections.length ? { sections: [dailyRecommendationEntry(), ...sections], hasMore: false } : body.error ? body : error('UNAVAILABLE');
 }

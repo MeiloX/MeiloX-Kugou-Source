@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import { kugouAccount } from './auth.js';
-import { feedCategories, feedOperations, onFeedResponse } from './feeds.js';
+import { dailyRecommendationEntry, feedCategories, feedOperations, onFeedResponse } from './feeds.js';
 import { signedRequest } from './kugou-api.js';
 import { artwork, catalogText, positiveId, toHostTrack, trackArtwork } from './tracks.js';
 
@@ -114,10 +114,7 @@ function dailyPage(data, operation) {
       recommendations: values.filter(row => row.reason).map(row => ({ trackId: row.track.trackId, reason: row.reason })) } };
   }
   return { categories: categories(), hasMore: false, sections: [
-    { id: 'daily-entry', title: '', layout: 'hero', items: [], cards: [
-      { id: 'everyday', title: daily.title, artworkUrl: artwork(data.cover_img_url) || values[0]?.track.artworkUrl,
-        target: { kind: 'route', route: 'everyday', parameters: {} } },
-    ] },
+    dailyRecommendationEntry(artwork(data.cover_img_url) || values[0]?.track.artworkUrl),
     { id: 'daily-tracks', title: daily.title, layout: 'tracks', items: values.slice(0, 100).map(({ track }) => ({ type: 'track', track })) },
   ] };
 }
