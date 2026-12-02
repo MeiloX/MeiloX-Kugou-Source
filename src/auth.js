@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import { md5Hex, signedRequest } from './kugou-api.js';
+import { accountMembership, membershipRequest } from './membership.js';
 import { artwork, catalogText } from './tracks.js';
 
 const loginUrl = 'https://m.kugou.com/loginReg.php?act=login&appid=3116&logintype=account' +
@@ -169,6 +170,14 @@ export function beginKugouAuth(operation, params, context) {
 }
 
 export function resumeKugouAuth(operation, response, state, context) {
+  if (state?.stage === 'auth-membership') {
+    if (sessionTag(context) !== state.tag) return { error: 'CANCELLED' };
+    const membership = accountMembership(response, state.id);
+    const result = state.result;
+    if (!membership) return { result };
+    if (result.profile) return { result: { ...result, profile: { ...result.profile, membership } } };
+    return { result: { ...result, membership } };
+  }
   if (state?.stage !== 'auth-profile') return null;
   const action = state.action;
   if (operation !== (action === 'account' ? 'account.get' : 'feature.invoke') ||
@@ -207,19 +216,21 @@ export function resumeKugouAuth(operation, response, state, context) {
   if (typeof pic === 'string' && /^https?:\/\/([\w-]+\.)*(kugou\.com|kgimg\.com)\//i.test(pic)) {
     account.avatarUrl = pic.replace(/^http:/i, 'https:');
   }
+  const withMembership = result => ({ request: membershipRequest(context, id),
+    state: { stage: 'auth-membership', id, tag: state.tag, result } });
   if (action === 'accountProfile' || action === 'accountDetail') {
     const profile = { id, nickname: displayName, avatarUrl: artwork(pic),
       signature: catalogText(data.descri || data.signature || data.des, 1000) || undefined,
       follows: profileCount(data.follows ?? data.fol_num ?? data.follow_num),
       followers: profileCount(data.fans ?? data.fan_num ?? data.fans_num) };
-    if (action === 'accountProfile') return { result: profile };
+    if (action === 'accountProfile') return withMembership(profile);
     const registered = Number(data.rtime ?? data.reg_time ?? data.regtime ?? data.addtime);
     const now = Number(data.servertime ?? data.server_time) || Math.floor(Date.now() / 1000);
     const createDays = Number.isSafeInteger(registered) && registered > 0 && registered <= now
       ? Math.floor((now - registered) / 86400) : undefined;
-    return { result: { profile, createDays, level: profileCount(data.level) } };
+    return withMembership({ profile, createDays, level: profileCount(data.level) });
   }
-  if (action === 'account') return { result: account };
+  if (action === 'account') return withMembership(account);
   if (action === 'sessionState') return { result: { authenticated: true, kind: state.session.kind, ...account } };
   const session = { ...state.session };
   if (data.vip_type != null && /^\d{1,3}$/.test(String(data.vip_type))) session.vip_type = String(data.vip_type);

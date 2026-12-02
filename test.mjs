@@ -118,10 +118,12 @@ test('web login verifies the same identity, saves its device session and preserv
     assert.deepEqual(reply('account.get', check, { status: 0, error_code: code }, web), { error });
   }
   assert.deepEqual(clone(plugin.onResponse('account.get', { status: 403 }, check.state, web)), { error: 'PERMISSION_DENIED' });
-  const result = reply('account.get', invoke('account.get', {}, web), ok(profile), web);
-  assert.equal(result.result.accountId, '42');
-  const accountRequest = invoke('account.get', {}, web);
-  assert.deepEqual(reply('account.get', accountRequest, ok(self), web).result, result.result);
+  const readAccount = data => {
+    const checked = reply('account.get', invoke('account.get', {}, web), ok(data), web);
+    return reply('account.get', checked, ok({}), web).result;
+  };
+  assert.equal(readAccount(profile).accountId, '42');
+  assert.deepEqual(readAccount(self), readAccount(profile));
   const stateRequest = login('sessionState', {}, web);
   assert.deepEqual(reply('feature.invoke', stateRequest, ok(self), web).result,
     { authenticated: true, kind: 'web', accountId: '42', displayName: 'Test account' });
@@ -130,6 +132,63 @@ test('web login verifies the same identity, saves its device session and preserv
   assert.deepEqual(invoke('account.get', {}, { ...configured, storage: loggedOut.storage }), { result: null });
   const conflicting = { ...context, config: { cookie: 'userid=17; KuGoo=a_id=3116&KugooID=42&t=sample' } };
   assert.deepEqual(invoke('account.get', {}, conflicting), { result: null });
+});
+
+test('account and profile badges reflect current KuGou Concept and main-site memberships', () => {
+  const account = 'account.get', feature = 'feature.invoke';
+  const requests = [
+    [account, invoke(account, {}, configured)],
+    ...['accountProfile', 'accountDetail'].map(action => [feature, invoke(feature,
+      { feature: 'account', action, parameters: { userId: '42' } }, configured)]),
+  ];
+  const main = { userid: 42, is_vip: 1, vip_type: 6, user_type: 13, y_type: 2 };
+  const concept = { busi_type: 'concept', product_type: 'svip', is_vip: 1, is_paid_vip: 0, y_type: 0 };
+  const data = (primary, products = []) => ({ main_vip: { 42: primary }, busi_vip: { 42: products } });
+  for (const [name, initial] of requests) {
+    const frame = reply(name, initial, ok(profile), configured);
+    assert.equal(frame.request.errorResponse, true);
+    assert.equal(new URL(frame.request.url).pathname, '/v2/batch_union_vipinfo');
+    assert.deepEqual(JSON.parse(frame.request.body).useridlist, [42]);
+    assert.doesNotMatch(JSON.stringify(frame.request), /test-token/);
+    const getProfile = result => result.profile ?? result;
+    for (const [fields, label] of [
+      [data(main, [concept]), '概念版VIP'],
+      [data(main, [{ ...concept, y_type: 1 }]), '年费概念版VIP'],
+      [data(main, [{ ...concept, is_vip: 0, vip_end_time: '2020-01-01 00:00:00' }]), '年费豪华VIP'],
+      [data({ ...main, user_type: 21, user_y_type: 21 }), '年费超级VIP'],
+      [data({ ...main, user_type: 21 }), '超级VIP'],
+      [data({ ...main, y_type: 0 }), '豪华VIP'],
+      [data({ is_vip: 0, m_type: 1, y_type: 1 }), '年费音乐包'],
+      [data({ is_vip: 0, m_type: 1 }), '音乐包'],
+    ]) {
+      const { membership } = getProfile(reply(name, frame, ok(fields), configured).result);
+      assert.equal(membership.label, label);
+      assert.match(membership.iconUrl, /^https:\/\/webvoobssdl\.kugou\.com\/[\da-f]{32}\.png$/);
+    }
+    const imageBase = 'https://imgessl.kugou.com/h5_pic/';
+    for (const [fields, label, url] of [
+      [{ svip_level: 2, y_type: 0 }, '豪华VIP Lv.2', imageBase + '20220803100047203901.png'],
+      [{ svip_level: '3' }, '年费豪华VIP Lv.3', imageBase + '20220803100245869708.png'],
+      [{ user_type: 21, svip_level: 6 }, '超级VIP Lv.6', imageBase + '20220803100927771567.png'],
+      [{ user_type: 21, user_y_type: 21, svip_level: 8 }, '年费超级VIP Lv.8', imageBase + '20220804164709585157.png'],
+      [{ svip_level: 9, y_type: 0 }, '豪华VIP Lv.9', 'https://webvoobssdl.kugou.com/81acddb7c4859049cf6df64c5b6fa065.png'],
+      [{ svip_level: 12 }, '年费豪华VIP Lv.9', 'https://webvoobssdl.kugou.com/c2a913a2c982b6aa8d4edd1e60025eb1.png'],
+      [{ svip_level: -1 }, '年费豪华VIP', 'https://webvoobssdl.kugou.com/825541137d60ec26bdf4a3d7bcdd51b2.png'],
+    ]) {
+      assert.deepEqual(getProfile(reply(name, frame, ok(data({ ...main, ...fields })), configured).result).membership,
+        { label, iconUrl: url });
+    }
+    for (const fields of [data({ ...main, is_vip: 0, svip_level: 5 }), data({ ...main, userid: 43 }),
+      data(null, [{ ...concept, userid: 43 }, { ...concept, product_type: 'tvip' }]),
+      { main_vip: { 43: main }, busi_vip: { 43: [concept] } }]) {
+      assert.equal(getProfile(reply(name, frame, ok(fields), configured).result).membership, undefined);
+    }
+    const original = getProfile(frame.state.result);
+    for (const unavailable of [{ error: 'TIMEOUT' }, { status: 401 }, { status: 200, body: '{' }]) {
+      assert.deepEqual(getProfile(clone(plugin.onResponse(name, unavailable, frame.state, configured)).result), original);
+    }
+    assert.equal(plugin.onResponse(name, { status: 200 }, frame.state, context).error, 'CANCELLED');
+  }
 });
 
 test('web recovery reuses the isolated profile, pins its owner and opens the login form at most once', () => {
