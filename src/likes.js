@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import { kugouAccount, sessionTag } from './auth.js';
-import { signedRequest, trackRequest, trackResult } from './kugou-api.js';
+import { cloudTrackResource, signedRequest, trackRequest } from './kugou-api.js';
 import { cloudTrackPage } from './library.js';
-import { cloudTrackEntry, decodeTrackId, positiveId } from './tracks.js';
+import { decodeTrackId, positiveId } from './tracks.js';
 
 const gateway = 'https://gateway.kugou.com';
 const router = 'cloudlist.service.kugou.com';
@@ -165,10 +165,8 @@ export function onLikeResponse(operation, response, state, context) {
   const data = body.data;
   if (state.stage === 'metadata') {
     const ref = decodeTrackId(state.ids[0]);
-    const track = trackResult(body, ref);
-    if (track.error) return track;
-    if (ref.albumId !== '0' && track.album?.albumId && ref.albumId !== track.album.albumId) return { error: 'NOT_FOUND' };
-    const entry = cloudTrackEntry(ref, track);
+    const entry = cloudTrackResource(body, ref);
+    if (entry.error) return entry;
     return dispatch(context, { ...state, entry, stage: 'write' });
   }
   if (data?.userid != null && String(data.userid) !== state.userid) return { error: 'AUTH_EXPIRED' };

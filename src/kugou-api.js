@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // KuGou Concept request formats follow KuGouMusicApi (MIT). See NOTICE.
-import { artwork, trackArtwork, positiveId } from './tracks.js';
+import { artwork, cloudTrackEntry, trackArtwork, positiveId } from './tracks.js';
 import { md5 } from '@noble/hashes/legacy.js';
 
 const gateway = 'https://gateway.kugou.com';
@@ -164,8 +164,13 @@ export function recordingTrack(items, ref) {
     .some(hash => typeof hash === 'string' && hash.toLowerCase() === ref.hash))) return null;
   const baseAlbum = positiveId(base.album_id);
   const infoAlbum = positiveId(item.album_info?.album_id);
-  const albumId = baseAlbum || infoAlbum;
-  if (baseAlbum && infoAlbum && baseAlbum !== infoAlbum || positiveId(ref.albumId) && ref.albumId !== albumId) return null;
+  const reportedAlbum = baseAlbum || infoAlbum;
+  const requestedAlbum = positiveId(ref.albumId);
+  if (baseAlbum && infoAlbum && baseAlbum !== infoAlbum) return null;
+  // A missing catalog album can only inherit a saved release when the exact
+  // recording and one of its listed file hashes have both been verified.
+  if (requestedAlbum && (reportedAlbum ? requestedAlbum !== reportedAlbum : !ref.hash)) return null;
+  const albumId = reportedAlbum || requestedAlbum;
   const artists = (Array.isArray(item.authors) ? item.authors : [])
     .map(it => artist(it?.base?.author_name, it?.base?.author_id)).filter(it => it.name);
   return {
@@ -176,13 +181,12 @@ export function recordingTrack(items, ref) {
   };
 }
 
-export function trackResult(body, ref) {
+function resolvedTrack(body, ref) {
   const failed = apiError(body);
   if (failed) return failed;
   if (!Array.isArray(body.data)) return error('INVALID_RESPONSE');
   if (positiveId(ref.albumAudioId)) {
-    const detail = recordingTrack(body.data, ref);
-    return detail ? { ...detail, ref } : error('NOT_FOUND');
+    return recordingTrack(body.data, ref) || error('NOT_FOUND');
   }
   const item = body.data.find(it => String(it?.hash).toLowerCase() === ref.hash);
   if (!item) return error('NOT_FOUND');
@@ -196,6 +200,18 @@ export function trackResult(body, ref) {
     durationMs: Math.max(0, Number(recording.info?.duration) || 0),
     artworkUrl: artwork(item.info?.image, recording.info?.image),
   };
+}
+
+export function trackResult(body, ref) {
+  const track = resolvedTrack(body, ref);
+  return track.error ? track : { ...track, ref };
+}
+
+export function cloudTrackResource(body, ref) {
+  const track = resolvedTrack(body, ref);
+  if (track.error) return track;
+  if (!track.title || positiveId(ref.albumId) && track.album.albumId && ref.albumId !== track.album.albumId) return error('NOT_FOUND');
+  return cloudTrackEntry(track.ref, track);
 }
 
 export function playbackRequest(context, ref, quality, session) {

@@ -67,8 +67,11 @@ test('search and detail preserve the same release and advance past missing files
     const linked = { ...release, audio_info: { hash, [encoding]: alternate.toUpperCase() } };
     assert.equal(reply('catalog.track', saved, ok([linked])).trackId, savedId);
   }
+  const withoutAlbum = reply('catalog.track', saved, ok([item]));
+  assert.equal(withoutAlbum.trackId, savedId);
+  assert.equal(withoutAlbum.album.albumId, '123');
   for (const unrelated of [
-    [item], [{ ...release, base: { ...release.base, album_id: 456 } }],
+    [{ ...item, audio_info: { hash } }], [{ ...release, base: { ...release.base, album_id: 456 } }],
     [{ ...release, base: { ...release.base, album_audio_id: 1 } }],
     [{ ...release, album_info: { album_id: 456 } }],
     [{ ...release, audio_info: { hash, unlisted_hash: alternate } }], [release, release],
@@ -359,6 +362,25 @@ test('likes and playlist edits preserve release identity and require a confirmed
   assert.equal(new URL(adding.request.url).pathname, '/cloudlist.service/v4/add_song');
   const [entry] = JSON.parse(adding.request.body).data;
   assert.deepEqual([entry.name, entry.timelen, entry.hash], ['Singer - Song', 274, hash.toUpperCase()]);
+
+  const alternate = 'a'.repeat(32);
+  const savedId = alternate + ':123:180308451';
+  const recording = { __status: 1, base: { album_audio_id: 180308451, songname: 'Song' },
+    audio_info: { hash, hash_320: alternate.toUpperCase() } };
+  for (const [operation, input, list] of [
+    ['track.like', { trackId: savedId, liked: true }, { listid: 6, type: 0, is_def: 2 }],
+    ['playlist.addTracks', { playlistId: 'cloud:42:6:0', trackIds: [savedId] }, { listid: 6, type: 0, name: 'Owned' }],
+  ]) {
+    const readList = reply(operation, invoke(operation, input, configured), ok({ userid: 42, info: [list] }), configured);
+    const metadata = reply(operation, readList, page([]), configured);
+    const saving = reply(operation, metadata, ok([recording]), configured);
+    const [resource] = JSON.parse(saving.request.body).data;
+    assert.deepEqual([resource.hash, resource.mixsongid, resource.album_id], [hash.toUpperCase(), 180308451, 123]);
+    assert.deepEqual(reply(operation, metadata, ok([{ ...recording, album_info: { album_id: 456 } }]), configured),
+      { error: 'NOT_FOUND' });
+    assert.deepEqual(reply(operation, metadata, ok([{ ...recording, audio_info: { hash } }]), configured),
+      { error: 'NOT_FOUND' });
+  }
 
   const scan = reply(op, invoke(op, { trackId: id, liked: false }, configured), index, configured);
   const write = reply(op, scan, page([other, song]), configured);

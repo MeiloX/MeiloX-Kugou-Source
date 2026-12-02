@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import { kugouAccount } from './auth.js';
 import { encryptedCloudRequest, encryptedCloudResponse } from './collections.js';
-import { md5Hex, recordingRequest, signedRequest, trackRequest, trackResult } from './kugou-api.js';
+import { cloudTrackResource, md5Hex, recordingRequest, signedRequest, trackRequest } from './kugou-api.js';
 import { cloudTrackPage, ownsPlaylist, playlist, playlistId } from './library.js';
-import { cloudTrackEntry, decodeTrackId, positiveId } from './tracks.js';
+import { decodeTrackId, positiveId } from './tracks.js';
 
 const gateway = 'https://gateway.kugou.com';
 const cloud = 'cloudlist.service.kugou.com';
@@ -334,10 +334,9 @@ function trackMetadata(operation, input, state, body, context, hops) {
   const resources = [];
   for (const i of state.batch) {
     const ref = decodeTrackId(input.trackIds[i]);
-    const track = trackResult(body, ref);
-    if (track.error) return track;
-    if (!track.title || positiveId(ref.albumId) && track.album?.albumId && track.album.albumId !== ref.albumId) return failure('NOT_FOUND');
-    resources.push(cloudTrackEntry(ref, track));
+    const entry = cloudTrackResource(body, ref);
+    if (entry.error) return entry;
+    resources.push(entry);
   }
   return advance(operation, input, { ...state, stage: 'add', resources }, context, hops);
 }
