@@ -257,6 +257,27 @@ test('quality candidates match distinct files for this recording and reject inco
   assert.equal(reply(name, first, ok([{ ...standard, album_audio_id: 2 }])).error, 'NOT_FOUND');
   const resolve = invoke('playback.resolve', { trackId: id, quality: 'lossless' });
   assert.equal(reply('playback.resolve', resolve, ok([standard])).error, 'UNAVAILABLE');
+  const legacy = 'f'.repeat(32) + ':123:180308451';
+  const base = { ...standard, album_id: 123 };
+  const replacement = { ...base, recommend_album_id: 123, relate_goods: [base, hq] };
+  const lookup = invoke(name, { trackId: legacy });
+  assert.deepEqual(reply(name, lookup, ok([replacement])), ['standard', 'exhigh']);
+  for (const change of [{ album_audio_id: 678 }, { album_id: 54 }, { recommend_album_id: 54 }, { hash: '0'.repeat(32) },
+    { relate_goods: [hq] }, { relate_goods: [{ ...base, info: { ...base.info, filesize: 44 } }] }]) {
+    assert.equal(reply(name, lookup, ok([{ ...replacement, ...change }])).error, 'NOT_FOUND');
+  }
+  const op = 'playback.resolve';
+  const params = { trackId: legacy, quality: 'exhigh' };
+  const guest = reply(op, invoke(op, params), ok([replacement]));
+  assert.equal(JSON.parse(guest.request.body).resource.hash, hash);
+  const verify = reply(op, invoke(op, params, configured), ok([replacement]), configured);
+  const authorize = reply(op, verify, ok({ auth: 'grant' }), configured);
+  assert.equal(new URL(authorize.request.url).searchParams.get('hash'), hash);
+  const metadata = { __status: 1, base: { album_audio_id: 180308451, album_id: 123, songname: 'Song', author_name: 'Artist' },
+    album_info: { album_id: 123 }, audio_info: { hash, timelength: 123000 } };
+  const detail = invoke('catalog.track', { trackId: legacy });
+  assert.equal(reply('catalog.track', detail, ok([metadata])).trackId, legacy);
+  assert.equal(reply('catalog.track', detail, ok([{ ...metadata, album_info: { album_id: 54 } }])), null);
 });
 
 test('guest playback reports the matched full recording and refuses previews and unrelated files', () => {
@@ -270,8 +291,21 @@ test('guest playback reports the matched full recording and refuses previews and
   assert.equal(result.uri, url);
   assert.equal(result.quality, 'standard');
   assert.equal(result.cachePolicy, 'NO_STORE');
+  const part = { ...item, status: 0, privilege: 10, pay_type: 3, fail_process: 12, info: { ...info, tracker_type: 'part' } };
+  assert.equal(reply(name, first, ok([part])).error, 'AUTH_REQUIRED');
+  assert.equal(reply(name, first, ok([{ ...part, hash: '9'.repeat(32) }])).error, 'UNAVAILABLE');
+  assert.equal(reply(name, first, ok([{ ...part, album_audio_id: 11 }])).error, 'UNAVAILABLE');
+  assert.equal(reply(name, first, ok([{ ...hq, status: 0, relate_goods: [part] }])).error, 'AUTH_REQUIRED');
+  assert.equal(reply(name, first, ok([part, item])).quality, 'standard');
+  const protectedOnly = { ...item, privilege: 8, pay_type: 0, info: { ...info, tracker_url: [], en_tracker_url: [url] } };
+  assert.equal(reply(name, first, ok([protectedOnly])).error, 'AUTH_REQUIRED');
+  assert.equal(reply(name, first, ok([protectedOnly, item])).quality, 'standard');
+  assert.equal(reply(name, first, ok([{ ...hq, status: 0, relate_goods: [protectedOnly, item] }])).quality, 'standard');
+  assert.equal(reply(name, first, ok([{ ...protectedOnly, hash: '9'.repeat(32) }])).error, 'UNAVAILABLE');
+  assert.equal(reply(name, first, ok([item]), configured).error, 'CANCELLED');
   for (const changed of [{ status: 0 }, { quality: 'flac' }, { hash: '1'.repeat(32) }, { album_audio_id: 2 },
     { info: { ...info, tracker_type: 'preview' } }, { info: { ...info, tracker_url: [], en_tracker_url: [url] } },
+    { info: { ...info, tracker_url: ['https://webfs.kugou.com/part/test.mp3'] } },
     { info: { ...info, tracker_url: ['https://webfs.kugou.com.example.org/test.mp3'] } }]) {
     assert.equal(reply(name, first, ok([{ ...item, ...changed }])).error, 'UNAVAILABLE');
   }
@@ -280,10 +314,26 @@ test('guest playback reports the matched full recording and refuses previews and
 test('account playback verifies grants and labels the actual asset when the tracker silently downgrades', () => {
   const name = 'playback.resolve';
   const request = invoke(name, { trackId: id, quality: 'exhigh' }, configured);
+  assert.equal(reply(name, request, catalog, context).error, 'CANCELLED');
   const first = reply(name, request, catalog, configured);
   assert.equal(new URL(first.request.url).pathname, '/v1/user_verify');
-  assert.equal(reply(name, first, { status: 0, error_code: 35005 }, configured).error, 'AUTH_EXPIRED');
+  for (const code of [20017, 20018, 35005]) {
+    assert.equal(reply(name, first, { status: 0, error_code: code }, configured).error, 'AUTH_EXPIRED');
+  }
+  assert.equal(reply(name, first, { error_code: 20028 }, configured).error, 'VERIFICATION_REQUIRED');
   assert.equal(reply(name, first, ok({}), configured).error, 'UNAVAILABLE');
+  for (const grant of ['', 'a b', 'a\tb', 'a\nb', '\x7f', 'a'.repeat(1025), 42, {}]) {
+    assert.equal(reply(name, first, ok({ auth: grant }), configured).error, 'UNAVAILABLE');
+  }
+  const opaque = 'v1:grant|a+b%=&#?';
+  const verify = reply(name, first, ok({ auth: opaque }), configured);
+  const authorize = reply(name, verify, ok({ auth: opaque, open_time: 1790000000 }), configured);
+  for (const [frame, key] of [[verify, 'authorization'], [authorize, 'auth']]) {
+    const target = new URL(frame.request.url);
+    assert.equal(target.hostname, 'gateway.kugou.com');
+    assert.equal(target.hash, '');
+    assert.deepEqual(target.searchParams.getAll(key), [opaque]);
+  }
   const second = reply(name, first, ok({ auth: 'user-grant' }), configured);
   assert.equal(new URL(second.request.url).searchParams.get('authorization'), 'user-grant');
   assert.equal(reply(name, second, ok({ auth: 'track-grant' }), configured).error, 'UNAVAILABLE');
@@ -296,10 +346,28 @@ test('account playback verifies grants and labels the actual asset when the trac
   assert.equal(reply(name, third, { ...response, hash: highHash, fileSize: 33000 }, configured).result.quality, 'exhigh');
   const ogg = { ...response, extName: 'ogg', hash: oggHash, fileSize: 31000, url: [url.replace('.mp3', '.ogg')] };
   assert.equal(reply(name, third, ogg, configured).result.quality, 'exhigh');
+  const current = { ...ogg, priv_status: undefined, backupUrl: ogg.url, url: [] };
+  assert.equal(reply(name, third, current, configured).result.quality, 'exhigh');
+  assert.equal(reply(name, third, { ...current, extName: 'flac', hash: losslessHash, fileSize: 70000,
+    backupUrl: [url.replace('.mp3', '.flac')] }, configured).result.quality, 'lossless');
+  for (const change of [{ priv_status: null }, { priv_status: 0 }, { status: 0 }, { fail_process: 12 },
+    { fail_process: [12] }, { fail_process: 'invalid' }, { is_free_part: 1 }, { tracker_type: 'part' },
+    { album_audio_id: 123 }, { fileSize: 0 }, { fileSize: undefined }, { fileSize: 'invalid' },
+    { backupUrl: [url.replace('/full/', '/part/').replace('.mp3', '.ogg')] }]) {
+    assert.ok(reply(name, third, { ...current, ...change }, configured).error);
+  }
   for (const change of [{ fileSize: 77 }, { hash: losslessHash }, { url: [url.replace('/full/', '/trial/')] }, { priv_status: 0 }]) {
     assert.equal(reply(name, third, { ...response, ...change }, configured).error, 'UNAVAILABLE');
   }
-  assert.equal(reply(name, third, response, context).error, 'AUTH_EXPIRED');
+  const denial = { status: 1, priv_status: 0, fail_process: 12 };
+  assert.deepEqual(reply(name, third, denial, configured), { error: 'UNAVAILABLE' });
+  const basic = reply(name, invoke(name, { trackId: id, quality: 'standard' }, configured), catalog, configured);
+  const verified = reply(name, basic, ok({ auth: 'user-grant' }), configured);
+  const tracker = reply(name, verified, ok({ auth: 'track-grant', open_time: 1790000000 }), configured);
+  for (const response of [denial, { status: 1, fail_process: [12] }, { status: 1, is_free_part: 1 }]) {
+    assert.deepEqual(reply(name, tracker, response, configured), { error: 'UNAVAILABLE', reason: 'PLAYBACK_RESTRICTED' });
+  }
+  assert.equal(reply(name, third, response, context).error, 'CANCELLED');
 });
 
 test('cloud playlists are owner-scoped, with separate public and private track requests', () => {
@@ -315,6 +383,37 @@ test('cloud playlists are owner-scoped, with separate public and private track r
   assert.equal(reply(op, first, ok({ info: rows, userid: 43 }), configured).error, 'AUTH_EXPIRED');
   const owner = invoke('playlist.tracks', { playlistId: privateId }, configured);
   assert.equal(JSON.parse(owner.request.body).listid, 7);
+  const ordered = ok({ userid: 42, listid: 7, count: 3, songs: [
+    { hash, sort: 2, songname: 'Third' }, { hash: highHash, sort: 0, songname: 'First' },
+    { hash: losslessHash, sort: 1, songname: 'Second' },
+  ] });
+  const readOrder = cursor => reply('playlist.tracks', invoke('playlist.tracks',
+    { playlistId: privateId, cursor, limit: 2 }, configured), ordered, configured);
+  const firstPage = readOrder('0');
+  assert.deepEqual(firstPage.items.map(item => item.title), ['First', 'Second']);
+  assert.equal(firstPage.nextCursor, '2');
+  const secondPage = readOrder(firstPage.nextCursor);
+  assert.deepEqual(secondPage.items.map(item => item.title), ['Third']);
+  assert.equal(secondPage.hasMore, false);
+  assert.equal(reply('playlist.tracks', owner, ok({ ...ordered.data, listid: 8 }), configured).error, 'INVALID_RESPONSE');
+  assert.equal(reply('playlist.tracks', owner, ok({ ...ordered.data, userid: 43 }), configured).error, 'INVALID_RESPONSE');
+  for (const cap of [100, 200]) {
+    const songs = Array.from({ length: 405 }, (_, sort) => ({ sort, hash: (sort + 1).toString(16).padStart(32, '0'), songname: String(sort) }));
+    const titles = [];
+    let cursor;
+    do {
+      const query = invoke('playlist.tracks', { playlistId: privateId, cursor, limit: 43 }, configured);
+      const { page, pagesize } = JSON.parse(query.request.body);
+      const size = Math.min(pagesize, cap);
+      const rows = songs.slice((page - 1) * size, page * size).reverse();
+      const result = reply('playlist.tracks', query, ok({ listid: 7, count: songs.length, songs: rows }), configured);
+      assert.ok(result.items.length > 0 && result.items.length <= 43);
+      titles.push(...result.items.map(item => item.title));
+      assert.ok(titles.length <= songs.length);
+      cursor = result.nextCursor;
+    } while (cursor);
+    assert.deepEqual(titles, songs.map(song => song.songname));
+  }
   const publicList = invoke('playlist.tracks', { playlistId: 'collection_3_1863870844_4_0' }, configured);
   assert.equal(new URL(publicList.request.url).searchParams.has('token'), false);
 
@@ -347,6 +446,15 @@ test('cloud playlists are owner-scoped, with separate public and private track r
   assert.equal(reply(liked, verify, ok([recording]), configured).items[0].track.trackId, hash + ':123:180308451');
   assert.equal(reply(liked, verify, ok([recording, recording]), configured).items[0].track.trackId, savedId);
   assert.equal(reply(liked, verify, ok([{ ...recording, audio_info: { hash } }]), configured).items[0].track.trackId, savedId);
+  const reissued = { ...recording, audio_info: { hash }, authors: [{ base: { author_id: 456, author_name: 'Artist' } }] };
+  const refreshed = reply(liked, verify, ok([reissued]), configured).items[0].track;
+  assert.equal(refreshed.trackId, hash + ':123:180308451');
+  assert.equal(reply('catalog.track', invoke('catalog.track', { trackId: refreshed.trackId }), ok([reissued])).trackId, refreshed.trackId);
+  for (const conflict of [
+    { authors: [{ base: { author_id: 457, author_name: 'Artist' } }] },
+    { base: { ...reissued.base, album_id: 999 } }, { base: { ...reissued.base, album_id: 0 } },
+    { base: { ...reissued.base, album_audio_id: 999 } }, { base: { ...reissued.base, songname: 'Saved (Live)' } },
+  ]) assert.equal(reply(liked, verify, ok([{ ...reissued, ...conflict }]), configured).items[0].track.trackId, savedId);
 });
 
 test('home opens daily recommendations and keeps personal songs or public fallbacks alongside playlists', () => {
@@ -415,7 +523,7 @@ test('likes and playlist edits preserve release identity and require a confirmed
     [{ trackId: id, liked: false }, { trackId: otherId, liked: true }]);
   const op = 'track.like';
   const add = reply(op, invoke(op, { trackId: id, liked: true }, configured), index, configured);
-  const catalog = reply(op, add, page([]), configured);
+  const catalog = reply(op, add, ok({ ...page([]).data, list_ver: 9 }), configured);
   const adding = reply(op, catalog, ok([{ __status: 1, base: { album_audio_id: 180308451, songname: 'Song' },
     audio_info: { hash, timelength: 274500 }, authors: [{ base: { author_name: 'Singer' } }] }]), configured);
   assert.equal(new URL(adding.request.url).pathname, '/cloudlist.service/v4/add_song');
@@ -454,9 +562,19 @@ test('likes and playlist edits preserve release identity and require a confirmed
     return frame;
   }
   const v4 = '/cloudlist.service/v4/get_list_all_file';
+  const detailPath = '/v4/get_list_all_file_v3';
+  for (const file of [song, other]) {
+    const accepted = ok({ listid: 6, list_ver: 10, info: [{ ...file, code: 1 }] });
+    const previous = ok({ ...page([]).data, list_ver: 9 });
+    const verify = readFrame(reply(op, adding, accepted, configured), true, v4);
+    const refresh = readFrame(reply(op, verify, previous, configured), true, '/v8/get_all_list');
+    const again = readFrame(reply(op, refresh, index, configured), true, detailPath);
+    assert.deepEqual(reply(op, again, previous, configured), file === song ? true : { error: 'UNAVAILABLE' });
+    assert.equal(reply(op, again, ok({ ...page([]).data, list_ver: 10 }), configured).error, 'UNAVAILABLE');
+  }
   for (const [liked, mutation] of [[true, adding], [false, write]]) {
-    const ack = ok({ data: { list_id: 6, userid: 42, code: 0, list_ver: 10 } });
-    const verify = readFrame(reply(op, mutation, ack, configured), liked, v4);
+    const ack = ok({ data: { list_id: 6, userid: 42, code: liked ? 1 : 0, list_ver: 10 } });
+    const verify = readFrame(reply(op, mutation, ack, configured), liked, liked ? v4 : detailPath);
     assert.equal(JSON.parse(verify.request.body).listid, 6);
     const missing = liked ? [other] : [song, other];
     const target = liked ? [song, other] : [other];
@@ -465,7 +583,7 @@ test('likes and playlist edits preserve release identity and require a confirmed
     // The first snapshot can show the previous membership, even after a successful write.
     for (const stale of [page(missing), ok({ ...page(target).data, list_ver: 9 })]) {
       const refresh = readFrame(reply(op, verify, stale, configured), liked, '/v8/get_all_list');
-      const again = readFrame(reply(op, refresh, index, configured), liked, v4);
+      const again = readFrame(reply(op, refresh, index, configured), liked, detailPath);
       assert.equal(reply(op, again, fresh, configured), true);
       assert.equal(reply(op, again, stale, configured).error, 'UNAVAILABLE');
       assert.equal(reply(op, again, { status: 0, errcode: 20018 }, configured).error, 'AUTH_EXPIRED');
@@ -504,13 +622,21 @@ test('creating a playlist uses its fresh owner-local receipt and never repeats t
   }
   assert.equal(reply(op, request, ok({ info: { listid: 17 } }), configured).error, 'UNAVAILABLE');
   assert.equal(reply(op, request, ok({ info: { listid: 18, code: 2 } }), configured).error, 'UNAVAILABLE');
+  assert.equal(reply(op, request, ok({ info: { listid: 18, code: 1, error_code: 12 } }), configured).error, 'UNAVAILABLE');
   assert.equal(reply(op, request, ok({ info: { listid: 18, list_create_userid: 77 } }), configured).error, 'UNAVAILABLE');
+  assert.equal(reply(op, request, ok({ userid: 77, info: { listid: 18, code: 1 } }), configured).error, 'AUTH_EXPIRED');
+  assert.equal(reply(op, request, ok({ listid: 17, info: { listid: 18, code: 1 } }), configured).error, 'UNAVAILABLE');
 
   function read(frame, rows) {
     if (frame.hostEffect) frame = invoke(op, { ...input, $continuation: { state: frame.continuation, effect: { ok: true } } }, configured);
     assert.equal(new URL(frame.request.url).pathname, '/v8/get_all_list');
     return reply(op, frame, index(rows), configured);
   }
+  const confirmed = reply(op, request, ok({ info: { ...created, list_create_userid: 42, source: 1, code: 1 } }), configured);
+  assert.equal(confirmed.hostEffect.type, 'source.continue');
+  assert.equal(read(confirmed, [existing, created]).playlistId, 'cloud:42:18:0');
+  assert.equal(read(confirmed, [existing]).playlistId, 'cloud:42:18:0');
+  assert.equal(read(confirmed, [{ ...created, list_create_userid: 77 }]).error, 'UNAVAILABLE');
   let frame = reply(op, request, ok({ total_ver: 6 }), configured);
   frame = read(frame, [existing]);
   frame = read(frame, [created, existing]);
@@ -548,12 +674,30 @@ test('edits add the exact recording to an empty owned list and confirm add, remo
   const alternate = reply(add, frame, ok({ count: 1 }), configured);
   assert.equal(new URL(alternate.request.url).pathname, '/cloudlist.service/v4/get_list_all_file');
   assert.equal(reply(add, alternate, ok({ count: 1 }), configured).error, 'INVALID_RESPONSE');
-  frame = reply(add, frame, ok({ listid: 18 }), configured);
+  frame = reply(add, frame, ok({ listid: 18, list_ver: 9 }), configured);
   frame = reply(add, frame, ok([{ __status: 1, base: { album_audio_id: 180308451, songname: '李白', author_name: '李荣浩' },
     audio_info: { hash, timelength: 273000 } }]), configured);
   assert.equal(new URL(frame.request.url).pathname, '/cloudlist.service/v4/add_song');
   const resource = JSON.parse(frame.request.body).data[0];
   assert.deepEqual([resource.mixsongid, resource.timelen], [180308451, 273]);
+  const acknowledgement = { fileid: 38, code: 1, hash: resource.hash, mixsongid: resource.mixsongid };
+  const before = ok({ listid: 18, list_ver: 9, count: 0 });
+  for (const change of [{ code: 2 }, { error_code: 12 }, { listid: 27 }]) {
+    const rejected = ok({ listid: 18, info: [acknowledgement, { fileid: 39, ...change }] });
+    assert.equal(reply(add, frame, rejected, configured).error, 'UNAVAILABLE');
+  }
+  assert.equal(reply(add, frame, ok({ info: [{ ...acknowledgement, userid: 43 }] }), configured).error, 'AUTH_EXPIRED');
+  for (const change of [{}, { hash: highHash }, { fileid: 0 }, { mixsongid: 456 }]) {
+    const receipt = ok({ list_ver: 10, info: [{ ...acknowledgement, ...change }] });
+    const pending = reply(add, frame, receipt, configured);
+    assert.equal(pending.hostEffect.type, 'source.continue');
+    const check = invoke(add, { ...input, $continuation: { effect: { ok: true }, state: pending.continuation } }, configured);
+    const again = reply(add, check, before, configured);
+    const outcome = reply(add, again, before, configured);
+    if (!Object.keys(change).length) assert.equal(outcome, true);
+    else assert.equal(outcome.error, 'UNAVAILABLE');
+    assert.equal(reply(add, again, ok({ listid: 18, list_ver: 10, count: 0 }), configured).error, 'UNAVAILABLE');
+  }
   frame = reply(add, frame, ok({ listid: 18, list_ver: 10, data: [{ fileid: 38 }] }), configured);
   assert.equal(frame.hostEffect.type, 'source.continue');
   frame = invoke(add, { ...input, $continuation: { effect: { ok: true }, state: frame.continuation } }, configured);
@@ -565,7 +709,7 @@ test('edits add the exact recording to an empty owned list and confirm add, remo
   const stale = ok({ ...tracks.data, list_ver: 9 });
   for (const lagging of [stale, ok({ listid: 18, count: 0 }), ok({ listid: 18 })]) {
     const recheck = reply(add, frame, lagging, configured);
-    assert.equal(new URL(recheck.request.url).pathname, verifyPath);
+    assert.equal(new URL(recheck.request.url).pathname, '/v4/get_list_all_file_v3');
     assert.equal(JSON.parse(recheck.request.body).listid, 18);
     assert.equal(reply(add, recheck, fresh, configured), true);
     assert.equal(reply(add, recheck, stale, configured).error, 'UNAVAILABLE');
@@ -581,7 +725,16 @@ test('edits add the exact recording to an empty owned list and confirm add, remo
   assert.deepEqual(JSON.parse(frame.request.body).data, [{ fileid: 38 }]);
   frame = reply(remove, frame, ok({ info: { listid: 18, code: 0 } }), configured);
   assert.equal(reply(remove, frame, ok({ count: 0 }), configured), true);
-  assert.equal(reply(remove, frame, tracks, configured).error, 'UNAVAILABLE');
+  function recheck(operation, pending, path) {
+    assert.equal(pending.hostEffect.type, 'source.continue');
+    assert.ok(pending.retryAfterMs > 0 && pending.retryAfterMs <= 1000);
+    const result = invoke(operation, { ...input, $continuation: { effect: { ok: true }, state: pending.continuation } }, configured);
+    assert.equal(new URL(result.request.url).pathname, path);
+    return result;
+  }
+  const verifyRemoval = recheck(remove, reply(remove, frame, tracks, configured), '/v4/get_list_all_file_v3');
+  assert.equal(reply(remove, verifyRemoval, tracks, configured).error, 'UNAVAILABLE');
+  assert.equal(reply(remove, verifyRemoval, ok({ count: 0 }), configured), true);
 
   const del = 'playlist.delete';
   frame = reply(del, invoke(del, { playlistId: input.playlistId }, configured), index([owner]), configured);
@@ -589,7 +742,9 @@ test('edits add the exact recording to an empty owned list and confirm add, remo
   assert.equal(JSON.parse(frame.request.body).type, 0);
   frame = reply(del, frame, ok({ total_ver: 11, info: { listid: 18, code: 0 } }), configured);
   assert.equal(reply(del, frame, index([]), configured), true);
-  assert.equal(reply(del, frame, index([owner]), configured).error, 'UNAVAILABLE');
+  const verifyDelete = recheck(del, reply(del, frame, index([owner]), configured), '/v8/get_all_list');
+  assert.equal(reply(del, verifyDelete, index([owner]), configured).error, 'UNAVAILABLE');
+  assert.equal(reply(del, verifyDelete, index([]), configured), true);
 });
 
 test('collection membership keeps albums, subscriptions and owned playlists distinct', () => {

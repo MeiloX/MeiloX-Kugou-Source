@@ -2,7 +2,7 @@
 import { kugouAccount, sessionTag } from './auth.js';
 import { cloudTrackResource, signedRequest, trackRequest } from './kugou-api.js';
 import { cloudTrackPage } from './library.js';
-import { decodeTrackId, positiveId } from './tracks.js';
+import { confirmsCloudAddition, decodeTrackId, positiveId } from './tracks.js';
 
 const gateway = 'https://gateway.kugou.com';
 const router = 'cloudlist.service.kugou.com';
@@ -37,7 +37,8 @@ function dispatch(context, state) {
   const session = kugouAccount(context);
   if (!session || session.userid !== state.userid || sessionTag(context) !== state.tag) return { error: 'AUTH_EXPIRED' };
   if (state.hops >= 4) {
-    return { hostEffect: { type: 'source.continue', parameters: {} }, continuation: { ...state, hops: 0 } };
+    return { hostEffect: { type: 'source.continue', parameters: {} }, continuation: { ...state, hops: 0 },
+      retryAfterMs: state.verify && state.page === 1 ? state.rechecked ? 700 : 350 : undefined };
   }
   state = { ...state, hops: state.hops + 1 };
   const auth = { userid: wireId(session.userid), token: session.token };
@@ -84,9 +85,9 @@ function startVerification(context, state, writeVer = state.writeVer) {
   // Ask the Concept reader for the committed list. If it still shows the old
   // state, reopen the owner's favorites index and read again from page one.
   return dispatch(context, { operation: state.operation, ids: state.ids, userid: state.userid,
-    tag: state.tag, listid: state.listid, wanted: state.wanted, hops: state.hops, writeVer,
+    tag: state.tag, listid: state.listid, wanted: state.wanted, hops: state.verify ? 4 : state.hops, writeVer, confirmed: state.confirmed,
     stage: state.verify ? 'index' : 'songs', verify: true, rechecked: Boolean(state.verify),
-    liteFiles: true, page: 1, read: 0, found: [], fileids: [] });
+    liteFiles: !state.verify && state.wanted, page: 1, read: 0, found: [], fileids: [] });
 }
 
 function cloudError(code) {
@@ -110,6 +111,7 @@ function readSongs(body, state, context) {
   if (page.listId && page.listId !== state.listid) return invalid();
   if (page.userid && page.userid !== state.userid) return { error: 'AUTH_EXPIRED' };
   const version = page.listVer ?? revision(data?.list_ver ?? body.list_ver);
+  if (state.verify && state.rechecked && state.confirmed && version != null && version < state.writeVer) return true;
   if (state.verify && version != null && (state.writeVer != null && version < state.writeVer ||
       state.pageVer != null && version !== state.pageVer)) return startVerification(context, state);
   const { rows, count: total } = page;
@@ -194,7 +196,8 @@ export function onLikeResponse(operation, response, state, context) {
   let writeVer = revision(body.list_ver);
   for (const record of records) {
     if (!record || typeof record !== 'object') continue;
-    const error = cloudError(record.error_code ?? record.errcode) || cloudError(record.code);
+    const error = cloudError(record.error_code ?? record.errcode) ||
+      (![1, '1'].includes(record.code) && cloudError(record.code));
     if (error) return error;
     const listid = record.listid ?? record.list_id;
     if (listid != null && String(listid) !== state.listid) return invalid();
@@ -202,5 +205,6 @@ export function onLikeResponse(operation, response, state, context) {
     const version = revision(record.list_ver);
     if (version != null) writeVer = Math.max(writeVer ?? 0, version);
   }
-  return startVerification(context, state, writeVer);
+  const confirmed = state.wanted && confirmsCloudAddition(data, [state.entry], state.listid, state.userid, state.pageVer, writeVer);
+  return startVerification(context, { ...state, confirmed }, writeVer);
 }

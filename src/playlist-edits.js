@@ -3,7 +3,7 @@ import { kugouAccount } from './auth.js';
 import { encryptedCloudRequest, encryptedCloudResponse } from './collections.js';
 import { cloudTrackResource, md5Hex, recordingRequest, signedRequest, trackRequest } from './kugou-api.js';
 import { cloudTrackPage, ownsPlaylist, playlist, playlistId } from './library.js';
-import { decodeTrackId, positiveId } from './tracks.js';
+import { confirmsCloudAddition, decodeTrackId, positiveId } from './tracks.js';
 
 const gateway = 'https://gateway.kugou.com';
 const cloud = 'cloudlist.service.kugou.com';
@@ -82,7 +82,8 @@ function advance(operation, input, state, context, hops) {
   // Leave room for the add request immediately after a metadata read. Large
   // trackIds stay in the original host parameters, outside continuation state.
   if (hops >= 4 || state.stage === 'metadata' && hops >= 3) {
-    return { hostEffect: { type: 'source.continue', parameters: {} }, continuation: state };
+    return { hostEffect: { type: 'source.continue', parameters: {} }, continuation: state,
+      retryAfterMs: state.verifying && state.page === 1 ? 350 : undefined };
   }
   const session = kugouAccount(context);
   if (!session || tag(session) !== state.tag) return failure('AUTH_EXPIRED');
@@ -158,6 +159,17 @@ function matchesList(row, id, session) {
     row.global_collection_id === id || row.list_create_gid === id;
 }
 
+function recheckWrite(state) {
+  if (state.rechecked) return conflict();
+  const next = { tag: state.tag, listId: state.listId, stage: state.stage, rechecked: true, page: 1 };
+  if (state.stage === 'tracks' && state.verifying) {
+    Object.assign(next, { verifying: true, fileIds: state.fileIds });
+  } else if (state.stage === 'index' && (state.updated || state.deleted)) {
+    Object.assign(next, { updated: state.updated, deleted: state.deleted, created: state.created });
+  } else return invalid();
+  return { hostEffect: { type: 'source.continue', parameters: {} }, continuation: next, retryAfterMs: 1000 };
+}
+
 function indexPage(operation, input, state, body, context, hops) {
   const session = kugouAccount(context);
   const data = body.data;
@@ -175,7 +187,10 @@ function indexPage(operation, input, state, body, context, hops) {
       before.push(listId);
       continue;
     }
-    if (!ownsPlaylist(row, session, true) || Number(row.is_def) || Number(row.is_del)) continue;
+    if (!ownsPlaylist(row, session, true) || Number(row.is_def) || Number(row.is_del)) {
+      if (state.createdPlaylist && listId === state.listId && number(row.type) === 0) return conflict();
+      continue;
+    }
     if (operation === 'playlist.create' && !state.listId) {
       if (row.name === input.title && !before.includes(listId)) found.push(listId);
     } else if (state.listId ? listId === state.listId : matchesList(row, input.playlistId, session)) {
@@ -185,7 +200,7 @@ function indexPage(operation, input, state, body, context, hops) {
   }
   const next = { ...state, totalVer, before, found };
   if (target) {
-    if (state.deleted) return conflict();
+    if (state.deleted) return recheckWrite(state);
     if (operation === 'playlist.create' && (!state.created || target.name !== input.title ||
         (target.is_pri != null && Number(target.is_pri) !== Number(Boolean(input.privacy))))) {
       if (state.created && !state.rechecked) return advance(operation, input, { ...state, page: 1, totalVer: undefined, rechecked: true }, context, hops);
@@ -195,7 +210,7 @@ function indexPage(operation, input, state, body, context, hops) {
     const list = playlist(target, id, session, true);
     if (!list) return invalid();
     if (state.updated) {
-      if (input.title !== undefined && target.name !== input.title || input.description !== undefined && (target.intro || '') !== input.description) return conflict();
+      if (input.title !== undefined && target.name !== input.title || input.description !== undefined && (target.intro || '') !== input.description) return recheckWrite(state);
       return operation === 'playlist.create' ? list : true;
     }
     const stable = { tag: state.tag, listId: number(target.listid), totalVer };
@@ -210,6 +225,7 @@ function indexPage(operation, input, state, body, context, hops) {
   }
   if (data.info.length >= indexPageSize) return advance(operation, input, { ...next, page: state.page + 1 }, context, hops);
   if (state.deleted) return true;
+  if (state.created && state.createdPlaylist && !state.updated) return state.createdPlaylist;
   if (operation !== 'playlist.create') return failure('PERMISSION_DENIED');
   if (!state.created) return advance(operation, input, { ...next, stage: 'create' }, context, hops);
   if (!state.listId && found.length === 1) {
@@ -247,8 +263,8 @@ function verifyAddedTracks(operation, input, state, context, hops) {
   if (state.rechecked) return conflict();
   // The Concept writer and reader use the owner's numeric list ID. A stale
   // snapshot may be read once more, without re-entering the mutation stages.
-  return advance(operation, input, { tag: state.tag, listId: state.listId, writeVer: state.writeVer,
-    stage: 'tracks', page: 1, liteFiles: true, verifying: true, rechecked: Boolean(state.verifying) }, context, hops);
+  return advance(operation, input, { tag: state.tag, listId: state.listId, writeVer: state.writeVer, confirmed: state.confirmed,
+    stage: 'tracks', page: 1, liteFiles: !state.verifying, verifying: true, rechecked: Boolean(state.verifying) }, context, hops);
 }
 
 function trackPage(operation, input, state, body, context, hops) {
@@ -266,6 +282,7 @@ function trackPage(operation, input, state, body, context, hops) {
   const total = raw.count ?? number(body.total);
   const version = raw.listVer ?? number(body.list_ver);
   if (verifyingAdd && version !== undefined && state.writeVer !== undefined && version < state.writeVer) {
+    if (state.rechecked && state.confirmed) return true;
     return verifyAddedTracks(operation, input, state, context, hops);
   }
   const listVer = state.listVer ?? version;
@@ -283,12 +300,14 @@ function trackPage(operation, input, state, body, context, hops) {
     if (!row) return invalid();
     const fileId = number(row.fileid ?? row.file_id);
     if (state.verifying && remove) {
-      if (fileIds.includes(fileId)) return conflict();
+      if (!fileId) return invalid();
+      if (fileIds.includes(fileId)) return recheckWrite(state);
       continue;
     }
     if (state.verifying && reorder) {
       const index = number(row.sort) ?? ((state.page - 1) * trackPageSize + offset);
-      if (fileId === undefined || fileIds[index] !== fileId || index in matches) return conflict();
+      if (!fileId || index in matches) return invalid();
+      if (fileIds[index] !== fileId) return recheckWrite(state);
       matches[index] = true;
       continue;
     }
@@ -338,19 +357,29 @@ function trackMetadata(operation, input, state, body, context, hops) {
     if (entry.error) return entry;
     resources.push(entry);
   }
-  return advance(operation, input, { ...state, stage: 'add', resources }, context, hops);
+  const expected = resources.map(({ hash, mixsongid, album_id }) => ({ hash, mixsongid, album_id }));
+  return advance(operation, input, { ...state, stage: 'add', resources, expected }, context, hops);
 }
 
 // v5 add_list returns the new owner-local ID in data, data.info or
 // data.data. Cloud-list revisions can live outside the nested row.
-function writeReceipt(data) {
+function writeReceipt(data, userid) {
   if (!data || typeof data !== 'object') return {};
   const nested = data.info ?? data.data ?? data;
   const row = Array.isArray(nested) ? (nested.length === 1 ? nested[0] : null) : nested;
+  const records = Array.isArray(nested) ? [data, ...nested] : [data, row];
+  let listId;
+  for (const record of records) {
+    if (record?.userid != null && String(record.userid) !== userid) return failure('AUTH_EXPIRED');
+    if (record?.code != null && ![0, 1].includes(number(record.code)) ||
+        [record?.error_code, record?.errcode].some(code => code != null && number(code) !== 0)) return conflict();
+    const target = number(record?.listid ?? record?.list_id);
+    if (target && listId && target !== listId) return conflict();
+    if (target) listId = target;
+  }
   return {
-    row, listId: number(row?.listid ?? row?.list_id ?? data.listid ?? data.list_id),
+    row, listId,
     listVer: number(row?.list_ver ?? data.list_ver), totalVer: number(data.total_ver ?? row?.total_ver),
-    code: row?.code ?? data.code,
   };
 }
 
@@ -361,13 +390,16 @@ export function onPlaylistEditResponse(operation, response, stored, context) {
   if (owner !== operation) return invalid();
   const body = key ? encryptedCloudResponse(response, key) : httpResult(response);
   if (body.error) return body;
+  if (state.stage === 'index') return indexPage(operation, input, state, body, context, hops);
+  if (state.stage === 'tracks') return trackPage(operation, input, state, body, context, hops);
+  if (state.stage === 'metadata') return trackMetadata(operation, input, state, body, context, hops);
+  const receipt = writeReceipt(body.data, session.userid);
+  if (receipt.error) return receipt;
+  if (receipt.listId && state.listId && receipt.listId !== state.listId) return conflict();
   switch (state.stage) {
-    case 'index': return indexPage(operation, input, state, body, context, hops);
-    case 'tracks': return trackPage(operation, input, state, body, context, hops);
-    case 'metadata': return trackMetadata(operation, input, state, body, context, hops);
     case 'create': {
-      const { listId, row, code, totalVer } = writeReceipt(body.data);
-      if (code != null && number(code) !== 0 || listId && state.before.includes(listId)) return conflict();
+      const { listId, row, totalVer } = receipt;
+      if (listId && state.before.includes(listId)) return conflict();
       const creator = positiveId(row?.list_create_userid ?? row?.create_userid);
       if (creator && creator !== session.userid || (row?.type != null && number(row.type) !== 0) ||
           Number(row?.is_def) || Number(row?.source) === 2) return conflict();
@@ -376,30 +408,33 @@ export function onPlaylistEditResponse(operation, response, stored, context) {
         // The authenticated create receipt identifies the new playlist even
         // when the list index has not caught up yet. Keep private IDs local.
         const created = { ...row, listid: listId, type: 0, name: input.title, is_pri: input.privacy ? 1 : 0 };
-        return playlist(created, playlistId(created, session), session, true) || invalid();
+        const createdPlaylist = playlist(created, playlistId(created, session), session, true);
+        if (!createdPlaylist) return invalid();
+        if (number(row?.code ?? body.data?.code) !== 1) return createdPlaylist;
+        return { hostEffect: { type: 'source.continue', parameters: {} }, retryAfterMs: 800,
+          continuation: { tag: state.tag, stage: 'index', page: 1, created: true, listId, createdPlaylist, createVer: totalVer } };
       }
       return advance(operation, input, { tag: state.tag, stage: 'index', page: 1, before: state.before, created: true, listId, createVer: totalVer }, context, hops);
     }
     case 'update':
     case 'delete': {
-      const receipt = writeReceipt(body.data);
-      if (receipt.listId && receipt.listId !== state.listId || receipt.code != null && number(receipt.code) !== 0) return conflict();
       return advance(operation, input, { tag: state.tag, stage: 'index', page: 1, listId: state.listId, created: state.created,
         updated: state.stage === 'update', deleted: state.stage === 'delete' }, context, hops);
     }
     case 'add': {
-      const receipt = writeReceipt(body.data);
-      if (receipt.listId && receipt.listId !== state.listId || receipt.code != null && number(receipt.code) !== 0) return conflict();
       const receiptVer = receipt.listVer ?? number(body.list_ver);
       const writeVer = receiptVer === undefined ? state.writeVer : Math.max(state.writeVer ?? 0, receiptVer);
-      return metadataBatch(operation, input, { tag: state.tag, listId: state.listId, writeVer, pending: state.pending }, context, hops);
+      const confirmed = state.confirmed !== false &&
+        confirmsCloudAddition(body.data, state.expected, state.listId, session.userid, state.writeVer ?? state.listVer, receiptVer);
+      return metadataBatch(operation, input, { tag: state.tag, listId: state.listId, writeVer, confirmed, pending: state.pending }, context, hops);
     }
     case 'remove':
     case 'reorder': {
-      const receipt = writeReceipt(body.data);
-      if (receipt.listId && receipt.listId !== state.listId || receipt.code != null && number(receipt.code) !== 0) return conflict();
-      return advance(operation, input, { tag: state.tag, stage: 'tracks', page: 1, listId: state.listId,
-        verifying: true, fileIds: state.fileIds }, context, hops);
+      const verification = { tag: state.tag, stage: 'tracks', page: 1, listId: state.listId, verifying: true, fileIds: state.fileIds };
+      if (state.stage === 'reorder') {
+        return { hostEffect: { type: 'source.continue', parameters: {} }, continuation: verification, retryAfterMs: 650 };
+      }
+      return advance(operation, input, verification, context, hops);
     }
     default: return invalid();
   }

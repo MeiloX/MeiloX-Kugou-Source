@@ -6,6 +6,7 @@ import { artwork, trackArtwork, catalogText, positiveId, toHostTrack } from './t
 const gateway = 'https://gateway.kugou.com';
 const cloudRouter = 'cloudlist.service.kugou.com';
 const cloudPageSize = 100;
+const ownedTrackPageSize = 200;
 const liked = 'library.likedTracks';
 const localPattern = /^cloud:([0-9]+):([0-9]+):([01])$/;
 const publicPattern = /^[A-Za-z0-9_-]{1,256}$/;
@@ -76,7 +77,14 @@ function needsRecording(song, ownCloud) {
 }
 
 function enrichSong(song, recordings) {
-  const detail = recordingTrack(recordings, song.ref);
+  let detail = recordingTrack(recordings, song.ref);
+  if (!detail && positiveId(song.ref.albumId) && positiveId(song.ref.albumAudioId) && song.title && song.artists.length) {
+    const current = recordingTrack(recordings, { albumId: song.ref.albumId, albumAudioId: song.ref.albumAudioId });
+    if (current?.title === song.title && current.artists.some(artist => song.artists.some(saved =>
+      artist.artistId && saved.artistId ? artist.artistId === saved.artistId : artist.name === saved.name))) {
+      detail = current;
+    }
+  }
   if (!detail) return song;
   const ref = detail.ref;
   return {
@@ -104,7 +112,8 @@ function libraryIndex(context, state) {
 
 function tracks(context, state) {
   const local = localPattern.exec(state.id);
-  const size = Math.min(state.limit, 50);
+  const size = local?.[3] === '0' && state.operation === 'playlist.tracks'
+    ? state.cloudSize ?? ownedTrackPageSize : Math.min(state.limit, 50);
   if (local) {
     const session = kugouAccount(context);
     if (!session || session.userid !== local[1]) return { error: 'AUTH_REQUIRED' };
@@ -144,6 +153,14 @@ function start(operation, params, context) {
   }
   const local = localPattern.exec(state.id);
   if (local && kugouAccount(context)?.userid !== local[1]) return { error: 'AUTH_REQUIRED' };
+  if (local?.[3] === '0' && operation === 'playlist.tracks') {
+    const capped = /^(\d+):([1-9]\d{0,2})$/.exec(params.cursor);
+    if (capped) {
+      state.offset = integer(capped[1]);
+      state.cloudSize = Number(capped[2]);
+      if (state.offset == null || state.cloudSize > ownedTrackPageSize) return { error: 'INVALID_RESPONSE' };
+    }
+  }
   if (operation === 'playlist.get') {
     if (local || ownGlobalId(state.id, kugouAccount(context))) return libraryIndex(context, { ...state, index: 0 });
     return tracks(context, { ...state, limit: 1, offset: 0 });
@@ -250,9 +267,23 @@ function projectTracks(data, state, context) {
   const raw = cloudTrackPage(data);
   if (!raw) return { error: 'INVALID_RESPONSE' };
   const { rows, count } = raw;
-  const songs = rows.slice(state.skip).map(song).filter(Boolean);
-  const next = state.offset - state.skip + rows.length;
-  const more = next > state.offset && (count === null ? rows.length === state.size : next < count);
+  const local = localPattern.exec(state.id);
+  if (local && (raw.listId && raw.listId !== local[2] || raw.userid && raw.userid !== local[1])) return { error: 'INVALID_RESPONSE' };
+  if (local?.[3] === '0' && state.operation === 'playlist.tracks') {
+    if (state.offset === state.skip && rows.length > 0 && rows.length < state.size && count > rows.length) {
+      state = { ...state, cloudSize: rows.length };
+      if (state.skip >= rows.length) return continueAt(context, state);
+    }
+    const positions = rows.map(row => integer(row?.sort));
+    if (positions.every(position => position !== null) && new Set(positions).size === rows.length) {
+      rows.sort((left, right) => Number(left.sort) - Number(right.sort));
+    }
+  }
+  const selected = rows.slice(state.skip, state.skip + Math.min(state.limit, 50));
+  const songs = selected.map(song).filter(Boolean);
+  const next = state.offset + selected.length;
+  const more = selected.length > 0 && (state.skip + selected.length < rows.length ||
+    (count === null ? rows.length === state.size : next < count));
   const page = { songs, next, more };
   const ownCloud = localPattern.test(state.id) || ownGlobalId(state.id, kugouAccount(context));
   const ids = [...new Set(songs.filter(song => needsRecording(song, ownCloud)).map(song => song.ref.albumAudioId))];
@@ -268,7 +299,7 @@ function finishTracks(context, state, page, recordings = []) {
   }
   return {
     items: state.operation === liked ? items.map(track => ({ type: 'track', track })) : items,
-    hasMore: page.more, nextCursor: page.more ? String(page.next) : null,
+    hasMore: page.more, nextCursor: page.more ? state.cloudSize ? `${page.next}:${state.cloudSize}` : String(page.next) : null,
   };
 }
 
@@ -302,7 +333,8 @@ export function onLibraryResponse(operation, response, state, context) {
     if (state.stage === 'libraryIndex' && state.operation === 'playlist.get' && !localPattern.test(state.id)) {
       return state.publicDetail || tracks(context, { ...state, limit: 1, offset: 0, checkedIndex: true });
     }
-    if (Number(body.error_code) === 20017) return { error: kugouAccount(context) ? 'AUTH_EXPIRED' : 'AUTH_REQUIRED' };
+    if ([20017, 20018, 35005].includes(Number(body.error_code))) return { error: kugouAccount(context) ? 'AUTH_EXPIRED' : 'AUTH_REQUIRED' };
+    if (Number(body.error_code) === 20028) return { error: 'VERIFICATION_REQUIRED' };
     if (Number(body.error_code) === 20010 && body.errmsg === 'get other list file fail') return { error: 'NOT_FOUND' };
     return { error: 'UNAVAILABLE' };
   }

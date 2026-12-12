@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import { beginComments, onCommentsResponse } from './comments.js';
 import { accountPlaylists, onAccountPlaylists } from './account.js';
-import { beginKugouAuth, kugouAccount, resumeKugouAuth } from './auth.js';
+import { beginKugouAuth, kugouAccount, resumeKugouAuth, sessionTag } from './auth.js';
 import { beginQrLogin, onQrLoginResponse } from './qr-login.js';
 import { searchRequest, searchResult, trackRequest, trackResult, playbackRequest, playbackResult,
-  levels, assetRequest, assetBatchRequest, recordingRequest, recordingAssets, beginAuthorizedPlayback, resumeAuthorizedPlayback } from './kugou-api.js';
+  levels, assetRequest, assetBatchRequest, recordingRequest, recordingAssets, playbackRecording, beginAuthorizedPlayback, resumeAuthorizedPlayback } from './kugou-api.js';
 import { entityOperations, entitySearch, onEntityResponse } from './entities.js';
 import { beginDiscovery, onDiscoveryResponse, withDiscoveryCategories } from './discovery.js';
 import { feedOperations, onFeedResponse } from './feeds.js';
@@ -90,13 +90,14 @@ function trackOperation(operation, params, context) {
   if (operation === 'playback.resolve') {
     const quality = wireQuality.get(params.quality || 'standard');
     if (!quality) return { error: 'UNAVAILABLE' };
-    return { request: assetRequest(context, ref), state: { stage: 'assets', ref, quality } };
+    return { request: assetRequest(context, ref), state: { stage: 'assets', ref, quality, owner: sessionTag(context) } };
   }
   if (operation === 'playback.qualities') return { request: assetRequest(context, ref), state: { ref } };
   return { request: trackRequest(context, ref), state: { ref } };
 }
 
 function onResponse(operation, response, state, context) {
+  if (operation === 'playback.resolve' && state.owner !== sessionTag(context)) return { error: 'CANCELLED' };
   if (operation === 'feature.invoke' && state?.qrLogin) return onQrLoginResponse(response, state, context);
   if (state?.commentAction) return onCommentsResponse(response, state, context);
   if (state?.accountPlaylists) return onAccountPlaylists(response, state, context);
@@ -131,19 +132,20 @@ function onResponse(operation, response, state, context) {
       return track.error === 'NOT_FOUND' ? null : track.error ? track : toHostTrack(track);
     }
     case 'playback.qualities': {
-      const assets = recordingAssets(data, state.ref);
+      const assets = recordingAssets(data, playbackRecording(data, state.ref));
       return assets.error ? assets : [...new Set(assets.map(asset => levels[asset.quality]))];
     }
     case 'playback.resolve': {
       if (state.stage === 'guest') return playbackResult(data, state);
       if (state.stage !== 'assets') return resumeAuthorizedPlayback(context, state, data, kugouAccount(context));
-      const { ref, quality } = state;
+      const { quality } = state;
+      const ref = playbackRecording(data, state.ref);
       const assets = recordingAssets(data, ref);
       if (assets.error) return assets;
       if (!assets.some(asset => asset.quality === quality)) return { error: 'UNAVAILABLE' };
       const session = kugouAccount(context);
-      if (session) return beginAuthorizedPlayback(context, ref, quality, session, assets);
-      return { request: playbackRequest(context, ref, quality), state: { ref, quality, assets, stage: 'guest' } };
+      if (session) return beginAuthorizedPlayback(context, ref, quality, session, assets, state.owner);
+      return { request: playbackRequest(context, ref, quality), state: { ...state, ref, assets, stage: 'guest' } };
     }
     case 'lyrics.get': return lyricsResponse(data, state, context);
     default: return { error: 'UNSUPPORTED' };

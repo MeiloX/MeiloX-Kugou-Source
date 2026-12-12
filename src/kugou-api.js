@@ -96,9 +96,10 @@ function album(title, id) {
 }
 
 function apiError(body) {
-  if (!body || typeof body !== 'object' || Array.isArray(body) || body.status == null) return error('INVALID_RESPONSE');
-  if (Number(body.error_code) === 35005) return error('AUTH_EXPIRED');
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return error('INVALID_RESPONSE');
+  if ([20017, 20018, 35005].includes(Number(body.error_code))) return error('AUTH_EXPIRED');
   if (Number(body.error_code) === 20028) return error('VERIFICATION_REQUIRED');
+  if (body.status == null) return error('INVALID_RESPONSE');
   if (Number(body.status) !== 1 || Number(body.error_code || 0) !== 0) return error('UNAVAILABLE');
   return null;
 }
@@ -186,7 +187,13 @@ function resolvedTrack(body, ref) {
   if (failed) return failed;
   if (!Array.isArray(body.data)) return error('INVALID_RESPONSE');
   if (positiveId(ref.albumAudioId)) {
-    return recordingTrack(body.data, ref) || error('NOT_FOUND');
+    const detail = recordingTrack(body.data, ref);
+    if (detail) return detail;
+    if (!positiveId(ref.albumId) || /^0+$/.test(ref.hash)) return error('NOT_FOUND');
+    const current = recordingTrack(body.data, { albumId: ref.albumId, albumAudioId: ref.albumAudioId });
+    const row = body.data.find(item => positiveId(item?.base?.album_audio_id) === ref.albumAudioId);
+    return current?.durationMs > 0 && current.artists.length && positiveId(row?.base?.album_id) === ref.albumId &&
+      positiveId(row.album_info?.album_id) === ref.albumId ? current : error('NOT_FOUND');
   }
   const item = body.data.find(it => String(it?.hash).toLowerCase() === ref.hash);
   if (!item) return error('NOT_FOUND');
@@ -240,6 +247,21 @@ function sameRecording(item, ref) {
     (!positiveId(ref.albumId) || !albumId || albumId === ref.albumId);
 }
 
+export function playbackRecording(body, ref) {
+  if (!positiveId(ref.albumAudioId) || !positiveId(ref.albumId) || /^0+$/.test(ref.hash) ||
+      !Array.isArray(body?.data) || body.data.length !== 1) return ref;
+  const row = body.data[0];
+  const hash = typeof row?.hash === 'string' ? row.hash.toLowerCase() : '';
+  if (hash === ref.hash || !hashPattern.test(hash) || /^0+$/.test(hash) ||
+      row.type !== 'audio' || String(row.quality) !== '128' || positiveId(row.album_audio_id) !== ref.albumAudioId ||
+      positiveId(row.album_id) !== ref.albumId || positiveId(row.recommend_album_id) !== ref.albumId ||
+      !Array.isArray(row.relate_goods)) return ref;
+  const base = row.relate_goods.find(item => item?.type === 'audio' && String(item.quality) === '128' &&
+    positiveId(item.album_audio_id) === ref.albumAudioId && String(item.hash).toLowerCase() === hash &&
+    sameRecording(item, ref) && Number(item.info?.filesize) > 0 && Number(item.info.filesize) === Number(row.info?.filesize));
+  return base ? { ...ref, hash } : ref;
+}
+
 export function recordingAssets(body, ref) {
   const failed = apiError(body);
   if (failed) return failed;
@@ -249,7 +271,7 @@ export function recordingAssets(body, ref) {
   if (!row) return error('NOT_FOUND');
   const assets = [];
   function add(quality, hash, ext, size) {
-    if (!hashPattern.test(hash || '') || !Object.hasOwn(formats, ext)) return;
+    if (typeof hash !== 'string' || !hashPattern.test(hash) || /^0+$/.test(hash) || !Object.hasOwn(formats, ext)) return;
     if ((quality === 'flac' || quality === 'high') !== (ext === 'flac')) return;
     const digest = hash.toLowerCase();
     if (!assets.some(asset => asset.hash === digest && asset.ext === ext)) {
@@ -271,16 +293,20 @@ export function recordingAssets(body, ref) {
   return assets;
 }
 
-function confirmedStream(assets, hash, ext, size, urls) {
-  const asset = assets.find(item => item.hash === String(hash).toLowerCase() && item.ext === ext &&
-    (!size || !item.size || Number(size) === item.size));
+function confirmedStream(assets, hash, ext, size, urls, requireSize = false) {
+  if (typeof hash !== 'string') return null;
+  const length = Number(size);
+  if (size != null && (!Number.isSafeInteger(length) || length <= 0)) return null;
+  const asset = assets.find(item => item.hash === hash.toLowerCase() && item.ext === ext &&
+    (requireSize ? item.size > 0 && length === item.size : size == null || !item.size || length === item.size));
   if (!asset || !Array.isArray(urls)) return null;
   const uri = urls.find(candidate => typeof candidate === 'string' &&
     /^https:\/\/webfs(?:\.[a-z0-9-]+)?\.kugou\.com\/[^\s\\#]+$/i.test(candidate) &&
+    !/\/(?:trial|preview|part)\//i.test(candidate.split('?')[0]) &&
     candidate.split('?')[0].toLowerCase().endsWith('.' + ext));
   if (!uri) return null;
   const stream = { uri, mimeType: formats[ext], quality: levels[asset.quality], contentId: asset.hash, cachePolicy: 'NO_STORE' };
-  if (Number.isSafeInteger(size) && size > 0) stream.contentLength = size;
+  if (length > 0) stream.contentLength = length;
   return stream;
 }
 
@@ -288,25 +314,35 @@ export function playbackResult(body, state) {
   const failed = apiError(body);
   if (failed) return failed;
   if (!Array.isArray(body.data)) return error('INVALID_RESPONSE');
+  let loginRequired = false;
+  let standard;
   for (const item of body.data) {
     if (!item || !sameRecording(item, state.ref)) continue;
     for (const asset of [item, ...(Array.isArray(item.relate_goods) ? item.relate_goods : [])]) {
-      const info = asset?.info;
-      if (!sameRecording(asset, state.ref) || Number(asset?.status) !== 1 ||
+      if (!asset || !sameRecording(asset, state.ref)) continue;
+      const info = asset.info;
+      const paidPreview = Number(asset.status) === 0 && Number(asset.pay_type) > 0 &&
+        Number(asset.privilege) > 0 && (info?.tracker_type === 'part' || Number(asset.fail_process) === 12);
+      const protectedOnly = Number(asset.status) === 1 && Number(asset.privilege) === 8 &&
+        Number(info?.tracker_status) === 1 && info.tracker_type === 'full' && !info.tracker_url?.length &&
+        Array.isArray(info.en_tracker_url) && info.en_tracker_url.length > 0;
+      if (String(asset.quality) === '128' && (paidPreview || protectedOnly) &&
+          state.assets.some(file => file.quality === '128' && file.hash === String(asset.hash).toLowerCase())) {
+        loginRequired = true;
+      }
+      if (Number(asset.status) !== 1 ||
           Number(info?.tracker_status) !== 1 || info.tracker_type !== 'full') continue;
-      if (asset !== item && String(asset.quality) !== state.quality) continue;
       const stream = confirmedStream(state.assets, asset.hash, String(info.extname).toLowerCase(), info.filesize, info.tracker_url);
-      if (stream && stream.quality === levels[asset.quality]) return stream;
+      if (!stream || stream.quality !== levels[asset.quality]) continue;
+      if (asset === item || String(asset.quality) === state.quality) return stream;
+      if (stream.quality === 'standard') standard = stream;
     }
   }
-  return error('UNAVAILABLE');
+  if (standard && loginRequired) return standard;
+  return error(loginRequired ? 'AUTH_REQUIRED' : 'UNAVAILABLE');
 }
 
-function sessionTag(session) {
-  return md5Hex(JSON.stringify([session.userid, session.token, session.mid || '', session.dfid || '']));
-}
-
-export function beginAuthorizedPlayback(context, ref, quality, session, assets) {
+export function beginAuthorizedPlayback(context, ref, quality, session, assets, owner) {
   if (!session?.userid || !session.token) return error('AUTH_REQUIRED');
   if (!Object.prototype.hasOwnProperty.call(levels, quality)) return error('UNSUPPORTED');
   const mid = midFor(context, session);
@@ -314,29 +350,44 @@ export function beginAuthorizedPlayback(context, ref, quality, session, assets) 
     request: signedRequest(context, gateway + '/v1/user_verify', { module_id: 51 }, {
       router: 'trackercdngz.kugou.com', session: { ...session, mid },
     }),
-    state: { stage: 'playback-verify', ref, quality, assets, mid, sessionTag: sessionTag(session) },
+    state: { stage: 'playback-verify', ref, quality, assets, mid, owner },
   };
 }
 
 function authGrant(value) {
-  return typeof value === 'string' && /^[a-zA-Z0-9_/.+=~-]{1,1024}$/.test(value);
+  return typeof value === 'string' && /^[\x21-\x7e]{1,1024}$/.test(value);
 }
 
-function authorizedStream(body, assets) {
-  if (Number(body.priv_status) !== 1 || (Array.isArray(body.fail_process) ? body.fail_process.length : Number(body.fail_process))) {
+function authorizedStream(body, { assets, ref, quality }) {
+  const failed = body.fail_process;
+  if (body.album_audio_id != null && positiveId(ref.albumAudioId) && positiveId(body.album_audio_id) !== ref.albumAudioId ||
+      positiveId(body.album_id) && positiveId(ref.albumId) && String(body.album_id) !== ref.albumId) {
+    return error('UNAVAILABLE');
+  }
+  const trialFlags = [body.is_free_part, body.isFreePart, body.is_trial];
+  const preview = body.tracker_type === 'part' || trialFlags.some(flag => [true, 1, '1'].includes(flag)) ||
+    (Array.isArray(failed) ? failed : [failed]).some(code => code === 12 || code === '12');
+  if (quality === '128' && ([0, '0'].includes(body.priv_status) || preview)) {
+    return { error: 'UNAVAILABLE', reason: 'PLAYBACK_RESTRICTED' };
+  }
+  if (body.priv_status !== undefined && ![1, '1'].includes(body.priv_status) ||
+      failed !== undefined && (Array.isArray(failed) ? failed.length : ![0, '0'].includes(failed)) ||
+      body.tracker_type !== undefined && body.tracker_type !== 'full' ||
+      trialFlags.some(flag => flag !== undefined && ![false, 0, '0'].includes(flag))) {
     return error('UNAVAILABLE');
   }
   const urls = [...(Array.isArray(body.url) ? body.url : []), ...(Array.isArray(body.backupUrl) ? body.backupUrl : [])]
     .filter(url => typeof url === 'string' && url.split('?')[0].includes('/full/'));
-  const stream = confirmedStream(assets, body.hash, String(body.extName || '').toLowerCase(), body.fileSize, urls);
+  const stream = confirmedStream(assets, body.hash, String(body.extName || '').toLowerCase(), body.fileSize, urls,
+    body.priv_status === undefined);
   return stream ? { result: stream } : error('UNAVAILABLE');
 }
 
 export function resumeAuthorizedPlayback(context, state, body, session) {
-  if (!session?.userid || !session.token || state.sessionTag !== sessionTag(session)) return error('AUTH_EXPIRED');
+  if (!session?.userid || !session.token) return error('AUTH_EXPIRED');
   const failure = apiError(body);
   if (failure) return failure;
-  if (state.stage === 'playback-tracker') return authorizedStream(body, state.assets);
+  if (state.stage === 'playback-tracker') return authorizedStream(body, state);
   const grant = body.data?.auth;
   if (!authGrant(grant)) return error('UNAVAILABLE');
   const authSession = { ...session, mid: state.mid };

@@ -108,6 +108,14 @@ await audioHeader(id, 'standard');
 const songPage = await run('catalog.search', { query: '李白', type: 'track', limit: 30 });
 const song = songPage.items.map(item => item.track).find(item => item.title === '李白' && item.album?.albumId === '968143');
 assert.ok(song?.artists.some(artist => artist.artistId === '93475'));
+for (const [type, query] of [['album', '模特'], ['artist', '李荣浩'], ['playlist', '华语']]) {
+  const results = await run('catalog.search', { type, query, limit: 10 });
+  assert.ok(results.items?.length && results.items.every(item => item.type === type), 'Search failed for ' + type);
+  await openItem(results.items[0]);
+}
+const restricted = await run('playback.resolve', { trackId: song.trackId, quality: 'standard' });
+if (restricted.error) assert.equal(restricted.error, 'AUTH_REQUIRED');
+else assert.equal(restricted.quality, 'standard');
 const discussion = await run('feature.invoke', { feature: 'social', action: 'comments',
   parameters: { contentType: 'track', contentId: song.trackId, pageSize: 5, sortType: 'recommended' } });
 assert.ok(discussion.result?.comments?.length && discussion.result.totalCount > 0);

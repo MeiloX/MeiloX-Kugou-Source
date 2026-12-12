@@ -113,7 +113,7 @@ function checked(body) {
   if (!body || body.status == null) return invalid();
   if (Number(body.status) === 1 && Number(body.error_code || 0) === 0) return body;
   const code = Number(body.error_code);
-  if ([20017, 35005].includes(code)) return { error: 'AUTH_EXPIRED' };
+  if ([20017, 20018, 35005].includes(code)) return { error: 'AUTH_EXPIRED' };
   if (code === 20028) return { error: 'VERIFICATION_REQUIRED' };
   return { error: 'UNAVAILABLE' };
 }

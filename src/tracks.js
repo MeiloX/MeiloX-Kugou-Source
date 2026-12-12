@@ -64,6 +64,29 @@ export function cloudTrackEntry(ref, track) {
   };
 }
 
+export function confirmsCloudAddition(data, expected, listId, userid, before, after) {
+  if (!Number.isSafeInteger(before) || !Number.isSafeInteger(after) || after <= before) return false;
+  const rows = data?.info ?? data?.data;
+  if (!Array.isArray(rows) || !expected?.length || rows.length !== expected.length) return false;
+  const remaining = new Map(expected.map(entry => [positiveId(entry.mixsongid), entry]));
+  if (remaining.has(undefined) || remaining.size !== rows.length) return false;
+  const files = new Set();
+  for (const row of rows) {
+    const recording = positiveId(row?.mixsongid ?? row?.add_mixsongid ?? row?.album_audio_id);
+    const file = positiveId(row?.fileid ?? row?.file_id);
+    const entry = remaining.get(recording);
+    if (!entry || !file || files.has(file) || ![1, '1'].includes(row.code) ||
+        typeof row.hash !== 'string' || row.hash.toUpperCase() !== entry.hash ||
+        positiveId(row.album_id) && positiveId(entry.album_id) && String(row.album_id) !== String(entry.album_id) ||
+        row.userid != null && String(row.userid) !== userid ||
+        (row.listid ?? row.list_id) != null && String(row.listid ?? row.list_id) !== String(listId) ||
+        ![0, '0'].includes(row.error_code ?? row.errcode ?? 0)) return false;
+    files.add(file);
+    remaining.delete(recording);
+  }
+  return !remaining.size;
+}
+
 export function toHostTrack(row) {
   const trackId = encodeTrackId(row?.ref);
   const title = catalogText(row?.title);
